@@ -1,26 +1,29 @@
+# HF-compatible implementation of the `Zarya` text diffusion model.
+# It wraps an unmodified causal backbone (`Qwen3ForCausalLM` by default) and overrides only generation
+# (`generate`, `generate_samples`, `generate_slotted`) and training (`forward` with `labels`).
 import inspect
 import os
+import re
 import warnings
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Any, Optional, Union
+from typing import TYPE_CHECKING, Any, Optional, Union
 
 import numpy as np  # noqa: F401
 import torch
-import torch.nn.functional as F
 import transformers
 from torch import nn
 from torch.distributions.binomial import Binomial
-from torch.nn.functional import cross_entropy
+from torch.nn.functional import cross_entropy, pad, softmax
 from torch.nn.utils.rnn import pad_sequence
-from transformers import AutoConfig, AutoModel
-from transformers.cache_utils import Cache, DynamicCache
+from transformers import AutoConfig, AutoModel, DynamicCache
+from transformers.cache_utils import Cache, StaticCache
 from transformers.configuration_utils import PretrainedConfig
 from transformers.generation import RepetitionPenaltyLogitsProcessor
 from transformers.generation.configuration_utils import GenerationMode
 from transformers.generation.logits_process import LogitsProcessorList
-from transformers.generation.stopping_criteria import StoppingCriteriaList
+from transformers.generation.stopping_criteria import MaxLengthCriteria, StoppingCriteriaList
 from transformers.generation.utils import ALL_CACHE_NAMES, GenerateOutput, GenerationMixin
 from transformers.integrations.deepspeed import is_deepspeed_zero3_enabled
 from transformers.modeling_layers import GradientCheckpointingLayer
@@ -71,19 +74,73 @@ except ImportError:
         GenerationMode.CONSTRAINED_BEAM_SEARCH: "transformers-community/constrained-beam-search",
     }
 
+try:
+    from transformers.utils.generic import is_flash_attention_requested
+except ImportError:
+
+    def is_flash_attention_requested(
+        config=None,
+        requested_attention_implementation: Optional[str] = None,
+        version: Optional[Union[int, list[int]]] = None,
+    ) -> bool:
+        """
+        Checks whether some flavor of flash attention is requested or not. Optionally, checks for specific versions of
+        flash attention.
+
+        This is checked against one of the two arguments, i.e. either the `config` or the directly passed value
+        `requested_attention_implementation`. Otherwise, an error will be raised (ambiguity).
+
+        The different versions of flash attention are usually
+        - Implementations based on the original flash attention repo: https://github.com/Dao-AILab/flash-attention
+        - Kernels implementations such as: https://huggingface.co/kernels-community/vllm-flash-attn3
+        """
+        if config is not None and requested_attention_implementation is not None:
+            raise ValueError(
+                "Requested attention implementation is ambiguous: "
+                "Please pass either the config or the name of the attention implementation, not both."
+            )
+
+        if config is not None:
+            checked_attention_implementation = config._attn_implementation
+        else:
+            checked_attention_implementation = requested_attention_implementation
+
+        # theoretically can happen, equivalent to default implementation (sdpa/eager)
+        if checked_attention_implementation is None:
+            return False
+
+        # If a specific version is requested, look for a pattern of type "flash...{version}"
+        if version is not None:
+            if isinstance(version, int):
+                version = [version]
+            return any(re.match(r".*flash.*" + str(v), checked_attention_implementation) is not None for v in version)
+
+        # Otherwise, just check "flash" is in the attention implementation
+        return "flash" in checked_attention_implementation
+
+
+if TYPE_CHECKING:
+    from transformers.generation.streamers import BaseStreamer
+
+# Model configuration (`ZaryaConfig`) and generation configuration (`ZaryaGenerationConfig`)
+# shipped next to this file in the checkpoint directory.
 from .configuration import ZaryaConfig
 from .generation_utils import ZaryaGenerationConfig
 
 logger = logging.get_logger(__name__)  # pylint: disable=invalid-name
 logger.setLevel(logging.INFO)
 
-DEFAULT_DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+# Module-level device flag: `CUDA_AVAIL` is used to detect if CUDA is available.
+CUDA_AVAIL = torch.cuda.is_available()
 
 
 @dataclass
 class ZaryaGenerationOutput(ModelOutput):
     """
     Output class for Zarya generation.
+
+    Returned by `generate` / `generate_slotted` when `return_dict_in_generate=True`, otherwise a plain
+    `torch.LongTensor` is returned.
 
     Args:
         sequences (`torch.LongTensor` of shape `(batch_size, sequence_length)`):
@@ -102,6 +159,11 @@ class ZaryaGenerationOutput(ModelOutput):
         tokens_per_forward (`torch.LongTensor` of shape (`batch_size`)):
             The number of tokens per forward in this `generate` call, for each member in the batch. This is often
             used as a secondary evaluation metric for text diffusion models.
+
+    Actual contents in slotted mode: `sequences` holds prompt tokens plus generated tokens (truncated at the
+    first EOS); in slotted mode `tokens_per_forward` is a `float` = sum of TPF contributions / number of
+    forward passes (in `generate` it is averaged over the batch). `scores`, `logits`, `attentions` and
+    `hidden_states` are never filled (kept for BC with the AR API).
     """
 
     sequences: torch.LongTensor
@@ -118,30 +180,34 @@ class ZaryaGenerationOutput(ModelOutput):
 
 
 class DiffusionDynamicCache(DynamicCache):
-    def __init__(self, num_hidden_layers: Optional[int] = None):
-        super().__init__(num_hidden_layers)
+    """`DynamicCache` with a bulk write of key/value pairs, used by the slotted generation algorithm.
+
+    Everything else (element access, `crop`, `batch_select_indices`, `batch_repeat_interleave`,
+    `get_seq_length`, `activate_past_recording`) is inherited from `DynamicCache`.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
 
     def full_update(
         self,
         new_kv: tuple,
         cache_kwargs: Optional[dict[str, Any]] = None,
     ):
+        """Write key/value tensors into the existing layers of the cache.
+
+        Args:
+            new_kv: iterable of `(key_states, value_states)` pairs, one per layer; the pair at position
+                `layer_idx` is written into `self.layers[layer_idx]`.
+            cache_kwargs: optional extra kwargs forwarded to the layer `update` as the third positional
+                argument.
+
+        Returns:
+            None. The cache is modified in place; layer `update` appends to the stored K/V of that layer.
+            The number of layers must already exist in the cache (layers are not created here).
+        """
         for layer_idx, (key_states, value_states) in enumerate(new_kv):
             self.layers[layer_idx].update(key_states, value_states, cache_kwargs)
-
-    def select_partial(
-        self,
-        indices: torch.Tensor,
-    ):
-        for layer_idx in range(len(self.layers)):
-            self.layers[layer_idx].keys = self.layers[layer_idx].keys[..., indices, :]
-            self.layers[layer_idx].values = self.layers[layer_idx].values[..., indices, :]
-
-    def batch_select_minibatch(self, indices: torch.Tensor):
-        """Only keep the `indices` in the batch dimension of the cache. Used in contrastive search."""
-        for layer_idx in range(len(self.layers)):
-            self.layers[layer_idx].keys = self.layers[layer_idx].keys[:indices, ...]
-            self.layers[layer_idx].values = self.layers[layer_idx].values[:indices, ...]
 
 
 @dataclass
@@ -170,6 +236,17 @@ class TextDiffusionLMOutputWithPast(ModelOutput):
 
             Attentions weights after the attention softmax, used to compute the weighted average in the self-attention
             heads.
+
+    Training-specific fields filled by `Zarya.forward`:
+        `loss_seq` (`torch.FloatTensor`): AR / cross-entropy part of the loss (`tensor([0.])` when it is disabled).
+        `loss_dif` (`torch.FloatTensor`): MDM (masked-token) part of the loss (`tensor([0.])` when disabled).
+        `acc_seq` (`torch.FloatTensor`): fraction of correctly predicted targets among non-`-100` AR targets;
+            `None` if the AR branch was not computed.
+        `acc_dif` (`torch.FloatTensor`): same as `acc_seq` for the MDM branch.
+        `loss` = `diffusion_loss_proportion * loss_dif + (1 - diffusion_loss_proportion) * loss_seq`.
+        `logits` depends on the branch: raw backbone logits (slotted training), the reordered MDM logits
+        (non-slotted inference) or the sum of the logits of the AR and diffusion passes
+        (non-slotted training).
     """
 
     loss: Optional[torch.FloatTensor] = None
@@ -184,7 +261,19 @@ class TextDiffusionLMOutputWithPast(ModelOutput):
 
 
 def _apply_repetition_penalty(logits: torch.FloatTensor, cur_x: torch.LongTensor, repetition_penalty: float):
-    """Apply repetition penalty to logits using RepetitionPenaltyLogitsProcessor."""
+    """Apply repetition penalty to logits using RepetitionPenaltyLogitsProcessor.
+
+    Args:
+        logits: `(batch_size, seq_len, vocab_size)` logits to penalize.
+        cur_x: `(batch_size, context_len)` already accepted context (prompt + accepted tokens). Its tokens
+            are the ones penalized.
+        repetition_penalty: HF penalty factor; `1.0` means no penalty.
+
+    Returns:
+        Logits of the same shape. With `repetition_penalty == 1.0` the input object itself is returned;
+        otherwise a new tensor where every position `i` was penalized against the full `cur_x` (the penalty
+        does not depend on the position), using `RepetitionPenaltyLogitsProcessor`.
+    """
     if repetition_penalty == 1.0:
         return logits
     rep_penalty_proc = RepetitionPenaltyLogitsProcessor(penalty=repetition_penalty)
@@ -194,23 +283,48 @@ def _apply_repetition_penalty(logits: torch.FloatTensor, cur_x: torch.LongTensor
     return processed_scores
 
 
-def _shift_logits_for_ar(logits: torch.FloatTensor):
+def _shift_logits_for_ar(logits: torch.FloatTensor) -> torch.FloatTensor:
     """Shift logits right by one position for autoregressive prediction.
 
     In autoregressive generation, we predict token t+1 from tokens 1..t,
     so we shift logits right by one position.
+
+    Args:
+        logits: `(batch_size, seq_len, vocab_size)`.
+
+    Returns:
+        `(batch_size, seq_len, vocab_size)` where position 0 repeats the original position 0 and position
+        `t > 0` holds the original logits of position `t - 1`.
     """
     return torch.cat([logits[:, :1], logits[:, :-1]], dim=1)
 
 
-def _compute_token_probabilities(logits: torch.FloatTensor, tokens: torch.LongTensor):
-    """Softmax over logits, then gather probability of `tokens`."""
-    probs = F.softmax(logits, dim=-1)
+def _compute_token_probabilities(logits: torch.FloatTensor, tokens: torch.LongTensor) -> torch.FloatTensor:
+    """Softmax over logits, then gather probability of `tokens`.
+
+    Args:
+        logits: `(batch_size, seq_len, vocab_size)`.
+        tokens: `(batch_size, seq_len)` token ids to score.
+
+    Returns:
+        `(batch_size, seq_len)` probability assigned by the softmax of `logits` to each token in `tokens`.
+    """
+    probs = softmax(logits, dim=-1)
     return torch.gather(probs, dim=-1, index=torch.unsqueeze(tokens, -1)).squeeze(-1)
 
 
 def _remove_accepted_slots(slots_x: torch.LongTensor, slots_pos_ids: torch.LongTensor, indices_to_remove: set):
-    """Remove accepted slot indices from slot tensors and return the filtered pair."""
+    """Remove accepted slot indices from slot tensors and return the filtered pair.
+
+    Args:
+        slots_x: `(batch_size, num_slots, slot_size)` slot token ids.
+        slots_pos_ids: `(batch_size, num_slots, slot_size)` slot position ids.
+        indices_to_remove: set of slot indices (along `dim=1`) to drop.
+
+    Returns:
+        `(slots_x, slots_pos_ids)` pair with the slots at `indices_to_remove` removed. Slots are kept in
+        their original order; an empty set returns both tensors unchanged (same objects).
+    """
     keep_mask = torch.ones(slots_x.shape[1], dtype=torch.bool, device=slots_x.device)
     keep_mask[list(indices_to_remove)] = False
     return slots_x[:, keep_mask, :], slots_pos_ids[:, keep_mask, :]
@@ -218,11 +332,11 @@ def _remove_accepted_slots(slots_x: torch.LongTensor, slots_pos_ids: torch.LongT
 
 def _verify_and_update_probs(
     model: Callable,
-    input_ids: torch.Tensor,
+    input_ids: torch.LongTensor,
     position_ids: torch.Tensor,
-    attention_mask: torch.Tensor,
+    attention_mask: torch.Tensor | None,
     past_key_values: DiffusionDynamicCache,
-    cur_x: torch.Tensor,
+    cur_x: torch.LongTensor,
     temperature: int,
     repetition_penalty: float,
 ):
@@ -232,6 +346,25 @@ def _verify_and_update_probs(
     This is the core verification pattern:
       forward → AR-shift → temperature scaling → rep penalty → softmax + gather
 
+    Args:
+        model: callable, either the model itself or its compiled wrapper. Called with `input_ids`,
+            `position_ids`, `attention_mask`, `past_key_values`, `use_cache=True` and
+            `logits_to_keep=input_ids.shape[1]`.
+        input_ids: `(1, n)` tokens to verify.
+        position_ids: `(1, n)` positions of those tokens.
+        attention_mask: `(1, context_len + n)` mask or `None` (then the backbone handles it itself).
+        past_key_values: `DiffusionDynamicCache` with the already accepted context; the forward pass
+            appends `n` positions to it (`use_cache=True`).
+        cur_x: `(1, context_len)` accepted context used by the repetition penalty.
+        temperature: scaling is applied only when `0 < temperature < 1`; values `>= 1` leave the logits
+            unchanged.
+        repetition_penalty: HF repetition penalty; `1.0` disables it.
+
+    Returns:
+        `(probs, outputs)`: `probs` is `(1, n)` - the probability of each supplied token when predicted from
+        the previous position (after the AR shift, optional temperature scaling and repetition penalty);
+        `outputs` is the raw backbone output whose `logits` are unshifted and whose `past_key_values` is the
+        extended cache.
     """
     outputs = model(
         input_ids=input_ids,
@@ -239,6 +372,7 @@ def _verify_and_update_probs(
         attention_mask=attention_mask,
         past_key_values=past_key_values,
         use_cache=True,
+        logits_to_keep=input_ids.shape[1],  # Calculate logits for the generated portion only
     )
     # Get autoregressive logits for verification
     logits = outputs.logits
@@ -257,7 +391,26 @@ def _sort_indices_only(
     masked: Optional[torch.Tensor] = None,
     masked_unshuffle: Optional[torch.Tensor] = None,
     keep_masks_unshuffled: bool = False,
-):
+) -> torch.Tensor:
+    """Build a sort permutation that puts unmasked tokens first and masked tokens after them.
+
+    Args:
+        indices: `(batch_size, seq_len)` token ids (used to derive `masked` when it is not given).
+        shuffle: if `True`, masked tokens are ordered randomly; if `False`, masked tokens keep their
+            left-to-right order.
+        mask_token_id: id of the mask token used to detect masked positions.
+        masked: optional `(batch_size, seq_len)` boolean mask of masked positions; defaults to
+            `indices == mask_token_id`.
+        masked_unshuffle: optional boolean mask of masked positions whose order is kept left-to-right when
+            `keep_masks_unshuffled=True`; defaults to `masked`.
+        keep_masks_unshuffled: only meaningful together with `shuffle=True`; forces the positions selected
+            by `masked_unshuffle` to be ordered left-to-right (used for the sequential phase).
+
+    Returns:
+        `(batch_size, seq_len)` permutation such that `gather(indices, 1, perm)` places all unmasked tokens
+        first (in their original order) followed by the masked tokens. Uses the global `torch.rand`
+        generator when `shuffle=True`, so results are reproducible only under a fixed seed.
+    """
     if masked is None:
         masked = indices == mask_token_id
     if shuffle:
@@ -274,13 +427,33 @@ def _sort_indices_only(
     return sort_idx
 
 
-def _init_generation_state(prompt: torch.Tensor, gen_length: int, mask_id: int, batch_size=1, **kwargs):
+def _init_generation_state(prompt: torch.Tensor, gen_length: int, mask_id: int, batch_size: int = 1, **kwargs):
     """Prepare mask tokens, position IDs, and initial context.
 
-    Handles both cases: prompt with/without mask tokens.
+    Handles both cases: prompt with/without mask tokens. Only the first row of `prompt` is used to inspect
+    the prompt structure, so the returned context describes a single sequence.
+
+    Args:
+        prompt: `(batch_size, prompt_len)` already tokenized prompt (may contain mask tokens).
+        gen_length: number of tokens to generate (the mask fill length for prompts without masks).
+        mask_id: id of the mask token.
+        batch_size: batch size used for the freshly created `gen_x` masks.
+        **kwargs: `attention_mask` `(batch_size, prompt_len)` (optional, all ones by default) and
+            `position_ids` `(batch_size, prompt_len)` (required in the branch that rebuilds the prompt).
 
     Returns:
-        (gen_x, gen_pos_ids, cur_x, prompt_pos_ids)
+        `(gen_x, gen_pos_ids, cur_x, prompt_pos_ids, attention_mask)`:
+            `gen_x` - `(batch_size, n_gen)` mask tokens to be filled;
+            `gen_pos_ids` - `(1, n_gen)` positions of those masks;
+            `cur_x` - the known context (the prompt, or its non-masked tokens when the prompt contained
+            masks), one row;
+            `prompt_pos_ids` - `(1, prompt_len)` positions of `cur_x`;
+            `attention_mask` - `(1, prompt_len)` mask matching `cur_x`.
+        Branch 1 (the prompt contains at least one mask, e.g. fill-in-the-middle): the masks are moved out of
+        the prompt into `gen_x`, and the remaining prompt tokens and positions are compacted; if
+        `gen_length` exceeds the number of masks, the leftover masks are appended after the last position.
+        Branch 2 (no masks in the prompt, e.g. prefix completion): `gen_x` holds `gen_length` masks placed at
+        positions `prompt_len .. prompt_len + gen_length - 1`, and the prompt is kept as is.
     """
     attention_mask = kwargs.get("attention_mask")
     position_ids = kwargs.get("position_ids")
@@ -340,7 +513,26 @@ def _init_generation_state(prompt: torch.Tensor, gen_length: int, mask_id: int, 
 
 
 def _build_blocks(gen_length: int, serial_num_blocks: int, slot_size: int, skip_len: int = 0):
-    """Build the block schedule: divide gen_length into subblocks with slot-aligned boundaries."""
+    """Build the block schedule: divide gen_length into subblocks with slot-aligned boundaries.
+
+    Serial blocks are processed one after another; inside a serial block all slots are processed in
+    parallel. Each serial block is first emitted with its largest slot-multiple length, then the remainder is
+    emitted as extra subblocks (a trailing subblock may be smaller than `slot_size`).
+
+    Args:
+        gen_length: total number of tokens to generate.
+        serial_num_blocks: desired number of serial blocks (`< 1` is treated as 1; the effective value may
+            be reduced to 1 when the block length would be 0).
+        slot_size: desired slot size; it is reduced to `min(slot_size, block_length)`.
+        skip_len: number of leading tokens not covered by the schedule (e.g. masks already placed inside
+            the prompt); the schedule starts at `skip_len`.
+
+    Returns:
+        `(subblocks, slot_size, serial_num_blocks)` where `subblocks` is a list of
+        `{"start", "end", "slot_size"}` dicts (half-open ranges over the generation axis) and the last two
+        values are the effective `slot_size` and `serial_num_blocks` actually used.
+        When `gen_length - skip_len` is 0 the computation of `block_length` divides by zero.
+    """
     num_blocks = max(serial_num_blocks, 1)
     gen_length = gen_length - skip_len
     block_length = gen_length // num_blocks  # Length of each serial block
@@ -390,7 +582,7 @@ def _build_blocks(gen_length: int, serial_num_blocks: int, slot_size: int, skip_
 def add_gumbel_noise(
     logits: torch.Tensor,
     temperature: float,
-):
+) -> torch.FloatTensor:
     """
     Apply Gumbel noise to logits for sampling from categorical distributions.
 
@@ -407,7 +599,12 @@ def add_gumbel_noise(
         temperature: Sampling temperature
 
     Returns:
-        Noised logits with the same shape as input
+        Noised logits with the same shape as input.
+        `temperature == 0` returns `logits` unchanged (the object itself). Otherwise the computation is done
+        in `float64` (`float32` if the framework cannot cast to `float64`) and returns
+        `exp(logits) / (-log(u)) ** temperature` with `u ~ Uniform(0, 1)`; i.e. unnormalized probabilities
+        weighted by the U-shaped noise. Downstream `argmax` over such values is equivalent to sampling from
+        `softmax(logits)` with temperature `temperature`. Uses the global `torch.rand` generator.
     """
     if temperature == 0:
         return logits
@@ -427,6 +624,21 @@ def add_gumbel_noise(
 def suppress_token(
     logits: torch.FloatTensor, original_positions: torch.Tensor, position_limitation: torch.Tensor, token_id: int
 ):
+    """Forbid `token_id` at the selected positions by lowering its logit to the position-wise minimum.
+
+    Used to prevent EOS inside the prompt region (fill-in-the-prefix / fill-in-the-middle).
+
+    Args:
+        logits: `(batch_size, n, vocab_size)` logits (modified in place).
+        original_positions: `(batch_size, n)` position of every logit row (broadcastable to `logits`).
+        position_limitation: scalar or broadcastable tensor; rows with
+            `original_positions <= position_limitation` are affected.
+        token_id: token whose logit is suppressed at the affected rows.
+
+    Returns:
+        The same `logits` tensor with `logits[..., token_id]` set to `logits.min(dim=-1).values` at the
+        affected rows; other logits are untouched.
+    """
     positions_to_suppress = original_positions.le(position_limitation)
     if positions_to_suppress.any():
         new_logit_values = logits.min(dim=-1).values
@@ -454,11 +666,44 @@ def _accept_verified_prefix(
     device: torch.device,
     stopping_criteria: StoppingCriteriaList,
     logits_processor: LogitsProcessorList,
+    ignore_attn_processing: bool,
 ):
     """Attempt to accept full slots based on verification probabilities.
 
-    Returns updated state dict or None if no tokens could be accepted.
+    Phase A of the slotted loop: given the draft/verified tokens of the selected slots, accept the longest
+    prefix of tokens whose probability exceeds `token_threshold` (the first token of every slot is always
+    accepted), stop at the first EOS or at a triggered stopping criterion, append the accepted tokens to the
+    context and crop the KV cache to the new context length.
 
+    Args:
+        chosen_slots: `(num_chosen, slot_size)` candidate tokens (row 0 of the draft argmax).
+        chosen_pos: `(num_chosen, slot_size)` positions of those tokens.
+        chosen_probs: `(num_chosen, slot_size)` acceptance probabilities; column 0 holds the draft probability
+            of the first token, the other columns the AR verification probabilities.
+        topk_indices: `(num_chosen,)` indices of the chosen slots inside the current block.
+        cur_x: `(1, context_len)` accepted context.
+        cur_pos: `(1, context_len)` positions of the accepted context.
+        cur_attn: `(1, context_len)` attention values of the accepted context.
+        past_key_values: cache containing the context; cropped to the new context length when tokens are
+            accepted.
+        flat_predicted: `(1, num_slots * slot_size)` full flat draft block; accepted tokens are read from it.
+        flat_predicted_pos: `(1, num_slots * slot_size)` flat positions of the draft block.
+        slot_size: tokens per slot.
+        total_slots: number of slots in the current block.
+        token_threshold: minimum probability for a token to be accepted.
+        eos_token_id: token id that stops acceptance.
+        mask_id: id of the mask token (used to mask rejected tokens when the stopping criteria are called).
+        device: device of the created index tensors.
+        stopping_criteria: called with `(candidates, None, new_token_length=slot_size)` per slot row; a
+            positive result stops acceptance at that slot.
+        logits_processor: accepted for interface compatibility; not used.
+        ignore_attn_processing: when `True` the attention values are not extended.
+
+    Returns:
+        `None` if nothing can be accepted (`prefix_len == 0`, unreachable while `num_chosen >= 1`), otherwise
+        a dict with keys `cur_x`, `cur_pos`, `cur_attn`, `past_key_values`, `sum_TPF_add`, `forward_count_add`,
+        `eos_found`, `topk_indices` (remaining chosen slot indices), `prefix_slot_tag` (`True` when tokens were
+        accepted) and `indices_to_remove` (indices of slots to drop from the block).
     """
 
     # =====================================================================
@@ -498,6 +743,7 @@ def _accept_verified_prefix(
     eos_found_flag = torch.any(is_eos_in_prefix)
 
     is_early_stopping = stopping_criteria(
+        # One row per chosen slot: [current context | slot tokens with rejected ones masked].
         torch.hstack(
             (
                 cur_x.expand((chosen_slots.shape[0], -1)),
@@ -522,15 +768,18 @@ def _accept_verified_prefix(
         first_eos_pos_tensor = torch.argmax(is_eos_in_prefix.int())
 
         # Calculate slot and position within slot for EOS
+        # Number of slots up to and including EOS (1-based) and the offset of EOS inside its slot
         eos_slot_pos = first_eos_pos_tensor // slot_size + 1
         eos_token_pos = first_eos_pos_tensor - (first_eos_pos_tensor // slot_size) * slot_size
 
     if early_stopping_flag:
+        # Number (1-based) of the slot at which the criterion first triggered
         early_stopping_slot_pos = torch.argmax(is_early_stopping.int()).item() + 1
 
     if eos_found_flag or early_stopping_flag:
+        # Stop at the earliest of EOS and early stopping
         remain_slot_pos = min(early_stopping_slot_pos, eos_slot_pos)
-        eos_slot = topk_indices[remain_slot_pos - 1].item()
+        eos_slot: int = topk_indices[remain_slot_pos - 1].item()
         # Keep slots up to and including the EOS slot
         remain_indices.extend(topk_indices[:remain_slot_pos].tolist())
         topk_indices = torch.tensor([], device=device)
@@ -560,15 +809,16 @@ def _accept_verified_prefix(
         # =====================================================================
         token_indices = []
 
+        # Token ranges read from the flat draft block: full slots, the last one cut after EOS if present
         for i_idx, b_idx in enumerate(remain_indices):
             start_index = b_idx * slot_size
 
-            current_block_len = slot_size
+            current_slot_len = slot_size
             # If EOS exists and this is the last slot, then adjust the length.
             if eos_found_flag and i_idx == len(remain_indices) - 1:
-                current_block_len = eos_token_pos + 1
+                current_slot_len = eos_token_pos + 1
 
-            end_index = start_index + current_block_len
+            end_index = start_index + current_slot_len
             block_range = torch.arange(start_index, end_index, dtype=torch.long, device=device)
 
             token_indices.append(block_range)
@@ -582,14 +832,16 @@ def _accept_verified_prefix(
         # These tokens are now verified and will not change
         cur_x = torch.cat((cur_x, flat_predicted[:, full_token_indices]), dim=1)
         cur_pos = torch.cat((cur_pos, flat_predicted_pos[:, full_token_indices]), dim=1)
-        cur_attn = torch.cat((cur_pos, torch.ones_like(flat_predicted_pos[:, full_token_indices])), dim=1)
+        if not ignore_attn_processing:
+            cur_attn = torch.cat((cur_attn, torch.ones_like(flat_predicted_pos[:, full_token_indices])), dim=1)
 
         # Update KV cache (crop to current context size)
-        # The KV cache now contains all tokens up to cur_x
-        past_key_values.crop(cur_x.shape[1])
+        if past_key_values.get_seq_length() > cur_x.shape[1]:
+            # The KV cache will now contain all tokens up to cur_x
+            past_key_values.crop(-(past_key_values.get_seq_length() - cur_x.shape[1]))
 
         # Verify KV cache is properly synchronized
-        assert cur_x.shape[-1] == past_key_values.layers[0].keys.shape[-2]
+        assert cur_x.shape[-1] == past_key_values.get_seq_length()
 
         prefix_slot_tag = True
 
@@ -614,11 +866,11 @@ def _accept_verified_prefix(
 
 
 def _speculative_refinement(
-    current_slots: torch.Tensor,
+    current_slots: torch.LongTensor,
     chosen_pos: torch.Tensor,
     chosen_probs: torch.Tensor,
     topk_indices: torch.Tensor,
-    cur_x: torch.Tensor,
+    cur_x: torch.LongTensor,
     cur_attn: torch.Tensor,
     past_key_values: DiffusionDynamicCache,
     slot_size: int,
@@ -633,13 +885,48 @@ def _speculative_refinement(
     position_limitation: torch.Tensor,
     stopping_criteria: StoppingCriteriaList,
     logits_processor: LogitsProcessorList,
+    ignore_attn_processing: bool,
 ):
     """Iteratively refine tokens not accepted in the first verification pass.
 
-    Returns dict with keys:
-        kept_tokens, kept_pos_ids, past_key_values,
-        sum_TPF_add, forward_count_add, eos_found, first_eos_slot_idx,
-        accepted_indices (set), all accepted
+    Phase B of the slotted loop. The cache is expanded to one row per chosen slot; on every iteration the
+    still-unverified tail of each slot is drafted (masks are filled in a `use_cache=False` pass) and then
+    verified in a single cache-updating pass; tokens above `token_threshold` are accepted with the same
+    prefix (early-stop) rule as in `_accept_verified_prefix`, at least one new token per slot is guaranteed.
+    On EOS or a triggered stopping criterion the slots are truncated. Afterwards the cache is cropped to the
+    accepted context and only the row 0 keys/values of the verified tokens of the last `slot_size` positions
+    are written back (the not yet verified last token of a slot is dropped), so that the cache length always
+    stays equal to the context length.
+
+    Args:
+        current_slots: `(num_chosen, slot_size)` draft tokens of the chosen slots (modified in place during
+            drafting).
+        chosen_pos: `(num_chosen, slot_size)` positions of those tokens.
+        chosen_probs: `(num_chosen, slot_size)` probabilities from the first verification pass.
+        topk_indices: `(num_chosen,)` indices of the chosen slots inside the block (possibly truncated).
+        cur_x: `(1, context_len)` accepted context.
+        cur_attn: `(1, context_len)` attention values of the accepted context.
+        past_key_values: cache of the accepted context; expanded, updated and cropped in place.
+        slot_size: tokens per slot.
+        counts_slot: number of chosen slots (number of cache rows after expansion).
+        token_threshold: minimum probability for a token to be accepted.
+        eos_token_id: token id that stops generation.
+        mask_id: id of the mask token used while drafting.
+        repetition_penalty: HF repetition penalty applied in verification.
+        model: callable (model or compiled wrapper) used for the draft and verification passes.
+        device: device of the created index tensors.
+        batch_size: leading dimension used to reshape the kept tokens.
+        position_limitation: positions at or below which EOS is suppressed while drafting.
+        stopping_criteria: called per slot row; a positive result stops generation at that slot.
+        logits_processor: accepted for interface compatibility; not used.
+        ignore_attn_processing: when `True` the attention values are not expanded and no mask is passed.
+
+    Returns:
+        dict with keys `kept_tokens` `(batch_size, n_kept)`, `kept_pos_ids` `(batch_size, n_kept)` (tokens up to
+        and including the first EOS, or all slot tokens), `past_key_values` (cropped cache holding the
+        context), `sum_TPF_add`, `forward_count_add`, `eos_found` (bool), `first_eos_slot_idx` (slot row at
+        which generation stopped, `current_slots.shape[0]` if it did not) and `topk_indices` (truncated slot
+        indices).
     """
     # Prepare state
     # Token-level acceptance based on confidence threshold
@@ -655,16 +942,18 @@ def _speculative_refinement(
 
     # Clone slots for iterative refinement
     # These are the slots that were not accepted in the prefix phase
-    accepted_prefix_len = 0
+    accepted_prefix_len: int = 0
     eos_found = False
-    first_eos_slot_idx = -1
+    first_eos_slot_idx: int = -1
 
     # Expand KV cache for parallel slot processing
     if past_key_values is not None and counts_slot > 1:
         # Repeat KV cache for each slot to enable parallel processing
         # This allows us to verify multiple slots simultaneously
+        # (reduced back to a single row at the end of the function)
         past_key_values.batch_repeat_interleave(counts_slot)
-        cur_attn = cur_attn.expand((counts_slot, -1))
+        if not ignore_attn_processing:
+            cur_attn = cur_attn.expand((counts_slot, -1))
 
     # =====================================================================
     # ITERATIVE REFINEMENT: Speculative decoding with verification
@@ -701,10 +990,24 @@ def _speculative_refinement(
         draft_outputs = model(
             input_ids=masked_input,
             position_ids=input_pos,
-            attention_mask=torch.hstack((cur_attn, torch.ones_like(masked_input))),
+            attention_mask=torch.hstack(
+                (
+                    cur_attn,
+                    torch.ones(
+                        (masked_input.shape[0], accepted_prefix_len),
+                        dtype=masked_input.dtype,
+                        device=masked_input.device,
+                    ),
+                    torch.ones_like(masked_input),
+                )
+            )
+            if not ignore_attn_processing
+            else None,
             past_key_values=past_key_values,
             use_cache=False,
+            logits_to_keep=masked_input.shape[1],  # Calculate logits for the generated portion only
         )
+        # restore length of KV cache after drafting
         past_key_values.crop(-draft_outputs.logits.shape[1])
         draft_logits = suppress_token(draft_outputs.logits, input_pos, position_limitation, eos_token_id)
         proposed = torch.argmax(draft_logits, dim=-1)
@@ -719,12 +1022,24 @@ def _speculative_refinement(
         # After draft phase, we have predictions for all remaining tokens
         # Now we verify these predictions with a single forward pass
         verify_probs, verify_outputs = _verify_and_update_probs(
-            model,
-            input_tokens,
-            input_pos,
-            torch.hstack((cur_attn, torch.ones_like(input_tokens))),
-            past_key_values,
-            cur_x,
+            model=model,
+            input_ids=input_tokens,
+            position_ids=input_pos,
+            attention_mask=torch.hstack(
+                (
+                    cur_attn,
+                    torch.ones(
+                        (masked_input.shape[0], accepted_prefix_len),
+                        dtype=masked_input.dtype,
+                        device=masked_input.device,
+                    ),
+                    torch.ones_like(input_tokens),
+                )
+            )
+            if not ignore_attn_processing
+            else None,
+            past_key_values=past_key_values,
+            cur_x=cur_x,
             temperature=1,
             repetition_penalty=repetition_penalty,
         )
@@ -734,11 +1049,12 @@ def _speculative_refinement(
 
         # Keep at least one token per slot (first token must always be accepted)
         # This ensures we make progress even if draft is poor
-        keep_first = F.pad(acceptance_mask[:, remaining:], (1, 0), value=1)[:, :-1]
+        keep_first = pad(acceptance_mask[:, remaining:], (1, 0), value=1)[:, :-1]
         new_prob_mask[keep_first.bool()] = True
 
         # Update cumulative tags (early stopping after first rejection)
         # Once a token is rejected, all subsequent tokens in that block are also rejected
+        # (keep_first above forces the first unverified token of each slot to be accepted)
         new_tags = torch.cumprod(new_prob_mask.int(), dim=-1)
         acceptance_mask[:, remaining:] = new_tags
 
@@ -747,12 +1063,7 @@ def _speculative_refinement(
         eos_in_new = (current_slots[:, remaining:] == eos_token_id) & newly_verified
 
         early_stopping_in_new = stopping_criteria(
-            torch.hstack(
-                (
-                    cur_x.expand((current_slots.shape[0], -1)),
-                    torch.where(newly_verified, current_slots[:, remaining:], mask_id),
-                )
-            ),
+            torch.where(newly_verified, current_slots[:, remaining:], mask_id),
             None,
             new_token_length=current_slots[:, remaining:].shape[1],
         )
@@ -766,7 +1077,7 @@ def _speculative_refinement(
         if eos_in_new.any() or early_stopping_in_new.any():
             eos_found = True
             # Find first slot that contains EOS in newly verified region
-            first_eos_slot_idx = min(first_early_stopping_idx, first_eos_slot_idx)
+            first_eos_slot_idx = int(min(first_early_stopping_idx, first_eos_slot_idx))
 
             # Truncate at EOS token to stop generation
             current_slots = current_slots[: first_eos_slot_idx + 1]
@@ -776,7 +1087,7 @@ def _speculative_refinement(
             topk_indices = topk_indices[: first_eos_slot_idx + 1]
             # Crop KV cache to exclude rejected slots
             if verify_outputs.past_key_values is not None:
-                verify_outputs.past_key_values.batch_select_minibatch(first_eos_slot_idx + 1)
+                verify_outputs.past_key_values.batch_select_indices(torch.arange(first_eos_slot_idx + 1))
 
         # Advance accepted prefix length based on newly verified tokens
         cur_tags = acceptance_mask[:, remaining:]
@@ -784,15 +1095,17 @@ def _speculative_refinement(
         newly_accepted_len = len_per_block.min().item()
         if newly_accepted_len > 0:
             # Only advance if there are still unverified tokens
+            # (unless everything is accepted, the last verified token is re-checked on the next iteration)
             add_len = newly_accepted_len if acceptance_mask.all() else newly_accepted_len - 1
             accepted_prefix_len += add_len
 
             # Update KV cache with new context
             past_key_values = verify_outputs.past_key_values
-            if past_key_values is not None:
+            if past_key_values is not None and past_key_values.get_seq_length() > (
+                cur_x.shape[1] + accepted_prefix_len
+            ):
                 # make new length: cur_x.shape[1] + accepted_prefix_len
-                # past_key_values.crop(-(slot_size - accepted_prefix_len))
-                past_key_values.crop(cur_x.shape[1] + accepted_prefix_len)
+                past_key_values.crop(-(past_key_values.get_seq_length() - (cur_x.shape[1] + accepted_prefix_len)))
 
         if eos_found:
             break
@@ -811,7 +1124,7 @@ def _speculative_refinement(
     # Extract AR KV cache for the last slot (most recent tokens)
     # This preserves context for subsequent iterations
     ar_kv_cache = tuple((lp[0][:, :, -slot_size:, :], lp[1][:, :, -slot_size:, :]) for lp in past_key_values)
-    past_key_values.crop(cur_x.shape[1])
+    past_key_values.crop(-(past_key_values.get_seq_length() - cur_x.shape[1]))
     past_key_values.batch_select_indices(torch.tensor([0]).to(device))
 
     # Handle EOS in speculative slots
@@ -847,21 +1160,33 @@ def _speculative_refinement(
     }
 
 
-class Linear(torch.nn.Module):
+class Linear(nn.Module):
+    """Linear noise schedule `alpha(t) = alpha_0 * (1 - (1 - eps) * t)` used by the diffusion process."""
+
     def __init__(self, alpha_0=1, eps=1e-3):
         super().__init__()
         self.eps = eps
         self.alpha_0 = alpha_0
 
     def forward(self, t):
+        """Evaluate the schedule at time `t`.
+
+        Args:
+            t: scalar float or tensor of any shape (batch of diffusion times in `[0, 1]`).
+
+        Returns:
+            `(dalpha_t, alpha_t)`: `alpha_t = alpha_0 * (1 - (1 - eps) * t)` (same shape/dtype as `t`, or a
+            float for float input) and `dalpha_t = -alpha_0 * (1 - eps)` (a constant float independent of `t`).
+        """
         t = (1 - self.eps) * t
         alpha_t = self.alpha_0 * (1 - t)
         dalpha_t = -self.alpha_0 * (1 - self.eps)
         return dalpha_t, alpha_t
 
 
-# Copied from https://github.com/jdeschena/sdtt/blob/bbc54d5b3c5fcffd79602cff17ed34dde1f3eff6/src/sdtt/core/sampling/utils.py#L10
-def top_k_top_p_filtering(logits, top_k=0, top_p=0.0, filter_value=-float("Inf"), dim=-1):
+def top_k_top_p_filtering(
+    logits: torch.Tensor, top_k: int = 0, top_p: float = 0.0, filter_value: float = -float("Inf"), dim: int = -1
+):
     """Filter a distribution of logits using top-k/top-p (nucleus) filtering.
     Adapted from https://gist.github.com/thomwolf/1a5a29f6962089e871b94cbd09daf317
 
@@ -878,6 +1203,10 @@ def top_k_top_p_filtering(logits, top_k=0, top_p=0.0, filter_value=-float("Inf")
 
     Returns:
         logits: Tensor whose axis `dim` was filtered.
+
+    The filtering is applied in place: entries removed by top-k / top-p are overwritten with `filter_value`
+    and the same tensor (transposed back when `dim != -1`) is returned. At least one token always survives
+    the top-p step. `top_k` and `top_p` are disabled at their defaults (`0` / `0.0`).
     """
     if dim != -1:
         logits = torch.transpose(logits, dim, -1)
@@ -909,10 +1238,13 @@ def top_k_top_p_filtering(logits, top_k=0, top_p=0.0, filter_value=-float("Inf")
     return logits
 
 
-def get_reverse_indices(indices):
+def get_reverse_indices(indices: torch.Tensor) -> torch.Tensor:
     """
     indices: LongTensor of shape [B, N] representing permutations
     returns: LongTensor of shape [B, N] representing the inverse permutations
+
+    For every row, `reverse[b, indices[b, i]] = i`, so `gather(x, 1, indices)` can be undone with
+    `gather(y, 1, reverse)`.
     """
     B, N = indices.shape
     reverse_indices = torch.empty_like(indices)
@@ -922,10 +1254,17 @@ def get_reverse_indices(indices):
 
 
 class Zarya(PreTrainedModel, GenerationMixin):
-    """HF-compatible model."""
+    """HF-compatible model.
+
+    A thin wrapper around an unmodified causal backbone (`config.backbone_class`, `Qwen3ForCausalLM` by
+    default) that overrides only training (`forward`) and generation (`generate`, `generate_samples`,
+    `generate_slotted`) logic. The backbone does the actual sequence modeling; this class adds diffusion
+    masking, slot-based speculative generation and the loss combination.
+    """
 
     config: ZaryaConfig
     config_class = ZaryaConfig
+    generation_config: ZaryaGenerationConfig
     base_model_prefix = "backbone"
     prefix = "backbone"
     _skip_keys_device_placement = ["past_key_values"]
@@ -945,12 +1284,23 @@ class Zarya(PreTrainedModel, GenerationMixin):
     # In practice, it means that they support attention (mask) interface functions, fully pass the kwargs
     # through all modules up to the Attention layer, can slice logits with Tensor, and have a default TP plan
     _supports_attention_backend = True
+    # These capability flags affect the generic `GenerationMixin` code paths; the custom generation loops in
+    # this file always use `DiffusionDynamicCache` with `crop` / `batch_select_indices`.
     _can_record_outputs = {
         "hidden_states": GradientCheckpointingLayer,
         "attentions": nn.Module,
     }
 
     def __init__(self, config: ZaryaConfig):
+        """Build the model: default generation config, backbone and the diffusion schedule.
+
+        Args:
+            config: `ZaryaConfig`; `config.backbone_class` names the class inside `transformers.models` that is
+                instantiated as the backbone and receives this config as is.
+
+        Returns:
+            None.
+        """
         super().__init__(config)
         self.config: ZaryaConfig = config
         self.generation_config._from_model_config = False
@@ -978,10 +1328,16 @@ class Zarya(PreTrainedModel, GenerationMixin):
             pass
 
     def get_input_embeddings(self) -> nn.Module:
+        """Return the input embedding module of the backbone (e.g. `backbone.model.embed_tokens`)."""
         return self.backbone.get_input_embeddings()
 
-    def set_input_embeddings(self, new_embeddings: nn.Module):
-        self.backbone.set_input_embeddings(new_embeddings)
+    def set_input_embeddings(self, value: nn.Module):
+        """Replace the input embedding module of the backbone.
+
+        Args:
+            value: new `nn.Module` used by the backbone as its token embedding table.
+        """
+        self.backbone.set_input_embeddings(value)
 
     @classmethod
     def from_pretrained(
@@ -995,9 +1351,108 @@ class Zarya(PreTrainedModel, GenerationMixin):
         local_files_only: bool = False,
         token: Optional[Union[str, bool]] = None,
         revision: str = "main",
-        use_safetensors: bool = None,
+        use_safetensors: bool | None = None,
+        weights_only: bool = True,
+        fusion_config: dict[str, bool | dict[str, Any]] | None = None,
+        disable_mmap: bool | None = None,
         **kwargs,
     ):
+        """Load a `Zarya` model like `PreTrainedModel.from_pretrained`, with a custom generation config.
+
+        The model is set in evaluation mode by default using `model.eval()` (Dropout modules are deactivated). To train
+        the model, you should first set it back in training mode with `model.train()`.
+
+        The warning *Weights from XXX not initialized from pretrained model* means that the weights of XXX do not come
+        pretrained with the rest of the model. It is up to you to train those weights with a downstream fine-tuning
+        task.
+
+        The warning *Weights from XXX not used in YYY* means that the layer XXX is not used by YYY, therefore those
+        weights are discarded.
+
+        Parameters:
+            pretrained_model_name_or_path (`str` or `os.PathLike`, *optional*):
+                Can be either:
+
+                    - A string, the *model id* of a pretrained model hosted inside a model repo on huggingface.co.
+                    - A path to a *directory* containing model weights saved using
+                      [`~PreTrainedModel.save_pretrained`], e.g., `./my_model_directory/`. Directories saved with
+                      `save_pretrained(..., distributed_checkpoint=True)` are detected and loaded with distributed
+                      checkpointing (DCP), preserving the model's current mesh and placements. This requires
+                      `torch>=2.7` and loads strictly: every model key must be present in the checkpoint.
+                    - `None` if you are both providing the configuration and state dictionary (resp. with keyword
+                      arguments `config` and `state_dict`).
+            model_args (sequence of positional arguments, *optional*):
+                All remaining positional arguments will be passed to the underlying model's `__init__` method.
+            config (`Union[PreTrainedConfig, str, os.PathLike]`, *optional*):
+                Can be either:
+
+                    - an instance of a class derived from [`PreTrainedConfig`],
+                    - a string or path valid as input to [`~PreTrainedConfig.from_pretrained`].
+
+                Configuration for the model to use instead of an automatically loaded configuration. Configuration can
+                be automatically loaded when:
+
+                    - The model is a model provided by the library (loaded with the *model id* string of a pretrained
+                      model).
+                    - The model was saved using [`~PreTrainedModel.save_pretrained`] and is reloaded by supplying the
+                      save directory.
+                    - The model is loaded by supplying a local directory as `pretrained_model_name_or_path` and a
+                      configuration JSON file named *config.json* is found in the directory.
+            cache_dir (`Union[str, os.PathLike]`, *optional*):
+                Path to a directory in which a downloaded pretrained model configuration should be cached if the
+                standard cache should not be used.
+            ignore_mismatched_sizes (`bool`, *optional*, defaults to `False`):
+                Whether or not to raise an error if some of the weights from the checkpoint do not have the same size
+                as the weights of the model (if for instance, you are instantiating a model with 10 labels from a
+                checkpoint with 3 labels).
+            force_download (`bool`, *optional*, defaults to `False`):
+                Whether or not to force the (re-)download of the model weights and configuration files, overriding the
+                cached versions if they exist.
+            local_files_only(`bool`, *optional*, defaults to `False`):
+                Whether or not to only look at local files (i.e., do not try to download the model).
+            token (`str` or `bool`, *optional*):
+                The token to use as HTTP bearer authorization for remote files. If `True`, or not specified, will use
+                the token generated when running `hf auth login` (stored in `~/.huggingface`).
+            revision (`str`, *optional*, defaults to `"main"`):
+                The specific model version to use. It can be a branch name, a tag name, or a commit id, since we use a
+                git-based system for storing models and other artifacts on huggingface.co, so `revision` can be any
+                identifier allowed by git.
+
+                <Tip>
+
+                To test a pull request you made on the Hub, you can pass `revision="refs/pr/<pr_number>"`.
+
+                </Tip>
+            use_safetensors (`bool`, *optional*, defaults to `None`):
+                Whether or not to use `safetensors` checkpoints. Defaults to `None`. If not specified and `safetensors`
+                is not installed, it will be set to `False`.
+            weights_only (`bool`, *optional*, defaults to `True`):
+                Indicates whether unpickler should be restricted to loading only tensors, primitive types,
+                dictionaries and any types added via torch.serialization.add_safe_globals().
+                When set to False, we can load wrapper tensor subclass weights.
+            disable_mmap (`bool`, *optional*):
+                Whether to disable memory mapping when loading safetensors checkpoints. When `None` (default),
+                it is auto-detected to `True` when the checkpoint lives on an `hf-mount` FUSE filesystem
+                (used by HF Spaces/Endpoints), where mmap + parallel page-faults can deadlock. When `True`,
+                files are read fully into memory and parsed with `safetensors.torch.load`. When `False`, the
+                default memory-mapped loader is always used.
+            fusion_config (`dict[str, bool | dict[str, Any]]`, *optional*):
+                Optional fusion configuration applied before model instantiation. Each key enables a fusion family and
+                its value can either be `True` to enable that fusion with default options or a dictionary of
+                family-specific options. For example, `{"patch_embeddings": True}` enables patch embedding fusion.
+                This should only be used as an inference optimization, as it can slightly change outputs. If omitted,
+                `from_pretrained()` falls back to `config.fusion_config` when available. Refer to the fusion mapping
+                guide in `docs/source/en/fusion_mapping.md` for more details.
+            kwargs (remaining dictionary of keyword arguments, *optional*):
+                any other parent argument; additionally `output_loading_info` (return `(model, info)`),
+                `proxies` and `subfolder` are forwarded to the generation-config loading step.
+
+        Returns:
+            The loaded `Zarya` instance, or `(model, loading_info)` when `output_loading_info=True`.
+            After the parent loads the model, `_can_record_outputs` is taken from the backbone and the
+            generation config is replaced by `ZaryaGenerationConfig.from_pretrained(...)` merged with the
+            already loaded attributes, so the custom generation fields survive loading.
+        """
         _model = super().from_pretrained(
             pretrained_model_name_or_path,
             *model_args,
@@ -1009,6 +1464,9 @@ class Zarya(PreTrainedModel, GenerationMixin):
             token=token,
             revision=revision,
             use_safetensors=use_safetensors,
+            weights_only=weights_only,
+            fusion_config=fusion_config,
+            disable_mmap=disable_mmap,
             **kwargs,
         )
         # NOTE(Lin): we need to override the generation config
@@ -1047,6 +1505,24 @@ class Zarya(PreTrainedModel, GenerationMixin):
         diffusion_phase_only: bool = False,
         ignore_noise_schedule: bool = False,
     ) -> tuple[list, list]:
+        """Plan how many tokens to unmask at each generation step.
+
+        Args:
+            num_steps: number of steps; `dt = 1 / num_steps` is the time step of the noise schedule.
+            remaining_tokens: number of still masked tokens.
+            diffusion_phase_only: if `True`, the tokens left over after the loop are appended as one extra
+                step (the whole remainder is unmasked at once).
+            ignore_noise_schedule: if `True`, the noise schedule is not used: `floor(alpha_0 * remaining)`
+                tokens are spread evenly over `num_steps` steps (zeros are dropped).
+
+        Returns:
+            `(num_tokens_to_unmask, timestep_of_unmask)`: two equally long lists of `int`s / `float`s.
+            With the noise schedule (default) every step `t` in `linspace(1, dt, num_steps)` samples
+            `n ~ Binomial(remaining, unmask_probs_coef * (alpha(t - dt) - alpha(t)) / (1 - alpha(t)))`; `n` is
+            recorded (and subtracted from the remainder) when `0 < n < remaining`. After the loop the remainder
+            is appended as a final step when `diffusion_phase_only=True` (or when `alpha_0 == 1`). Timesteps
+            are recorded for information only.
+        """
         dt = 1 / num_steps
         if ignore_noise_schedule:
             base = int(remaining_tokens * self.alpha_0) // num_steps
@@ -1073,7 +1549,7 @@ class Zarya(PreTrainedModel, GenerationMixin):
                     timestep_of_unmask.append(t.item())
                     remaining_tokens -= n_unmask
             if (remaining_tokens != 0 and self.alpha_0 == 1) or diffusion_phase_only:
-                num_tokens_to_unmask.append(remaining_tokens.item())
+                num_tokens_to_unmask.append(int(remaining_tokens))
                 timestep_of_unmask.append(t.item())
         return num_tokens_to_unmask, timestep_of_unmask
 
@@ -1084,6 +1560,16 @@ class Zarya(PreTrainedModel, GenerationMixin):
           x: int torch.Tensor with shape (batch_size,
               diffusion_model_input_length), input.
           p_mask: float torch.Tensor with shape (batch_size, 1).
+
+        Returns:
+            `xt` of the same shape as `x`: `mask_token_id` at the positions selected for masking and the
+            original token elsewhere. With `config.grouped_noise=False` each position is masked independently
+            with probability `p_mask` (`rand(x.shape) < p_mask`). With `config.grouped_noise=True` the mask
+            positions are chosen in groups (special tokens are never masked):
+            the number to mask is `ceil(p_mask * n_nonspecial)`, then remaining positions are filled in order
+            by the steps labeled below (prefix-completion/FIS, then FIP, then FIM-style spans, then uniform
+            random positions), each step filling as much of the remaining budget as it can. Only positions that
+            still hold a non-special token are ever masked. Uses the global RNG.
         """
         special_tokens = torch.tensor(
             [self.config.pad_token_id, self.config.bos_token_id, self.config.eos_token_id],
@@ -1099,11 +1585,13 @@ class Zarya(PreTrainedModel, GenerationMixin):
             ).sum(-1)
             num_tokens_to_mask = (p_mask.squeeze(-1) * num_tokens).ceil().to(dtype=num_tokens.dtype, device=x.device)
 
+            # `span_length` = maximal length of a single masked group at this step
             span_length = torch.minimum(
                 num_tokens_to_mask,
                 torch.full_like(num_tokens_to_mask, self.config.max_span_length),  # "expanded" constant
             )
             # PrefixCompl + FIS
+            # Mask a block right before the first EOS (or at the end of the row when there is none).
             eos_indices = torch.nonzero(x == self.config.eos_token_id)
             if len(eos_indices) == 0:
                 # no eos
@@ -1134,6 +1622,7 @@ class Zarya(PreTrainedModel, GenerationMixin):
             )
 
             # FIP
+            # Mask a block right after BOS (or at the start of the row when there is none).
             bos_indices = torch.nonzero(x == self.config.bos_token_id)
             if len(bos_indices) == 0:
                 # no bos
@@ -1157,6 +1646,7 @@ class Zarya(PreTrainedModel, GenerationMixin):
                         move_indices[bos_row, start_idx:end_idx],
                     )
             # FIM
+            # Distribute the rest as several spans separated by at least `buffer_min` clean tokens.
             left_to_mask = (num_tokens_to_mask - move_indices.sum(-1)).clamp(min=0)
             span_length = torch.minimum(
                 left_to_mask,
@@ -1187,6 +1677,7 @@ class Zarya(PreTrainedModel, GenerationMixin):
                 )
 
             # ordinary noise
+            # Whatever is still unmasked goes to uniformly random clean positions.
             left_to_mask = (num_tokens_to_mask - move_indices.sum(-1)).clamp(min=0)
             for row_idx, tokens_to_mask in enumerate(left_to_mask):
                 if tokens_to_mask == 0:
@@ -1211,12 +1702,24 @@ class Zarya(PreTrainedModel, GenerationMixin):
                     move_indices[row_idx, : len(selected_indices)], True
                 )
         else:
+            # Independent per-position masking
             move_indices = torch.rand(*x.shape, device=x.device) < p_mask
         xt = torch.where(move_indices, self.config.mask_token_id, x)
         return xt
 
     @staticmethod
     def scale_to_bounds(x: torch.Tensor, new_min: torch.Tensor | float, new_max: float) -> torch.Tensor:
+        """Rescale `x` so that its minimum becomes `new_min` and its maximum becomes `new_max`.
+
+        Args:
+            x: input tensor of any shape.
+            new_min: lower bound of the output range.
+            new_max: upper bound of the output range.
+
+        Returns:
+            Tensor of the same shape: `x` linearly mapped from `[x.min(), x.max()]` to `[new_min, new_max]`.
+            If all values of `x` are equal, a tensor filled with `(new_min + new_max) / 2` is returned.
+        """
         # Calculate min and max of the input tensor
         min_val = x.min()
         max_val = x.max()
@@ -1236,6 +1739,19 @@ class Zarya(PreTrainedModel, GenerationMixin):
         return scaled_x
 
     def _sample_t(self, n: int):
+        """Sample `n` diffusion times for training.
+
+        Args:
+            n: number of times to sample (usually the batch size).
+
+        Returns:
+            `(n,)` float tensor on `self.device`:
+            - `sample_t_override > 0`: the constant `sample_t_override`;
+            - otherwise `t = (1 - sampling_eps) * u + sampling_eps` with `u ~ U(0, 1)` (the global RNG is used);
+              with `ordered_sampling=True`, `u` becomes `(u / n + i / n) % 1` for `i in range(n)`;
+            - if `0 < sample_t_upper < 1` and `max(t) > sample_t_upper`, all values are rescaled with
+              `scale_to_bounds(t, min(t), sample_t_upper)`.
+        """
         if self.config.sample_t_override > 0:
             t = torch.full((n,), fill_value=self.config.sample_t_override, device=self.device)
         else:
@@ -1252,6 +1768,15 @@ class Zarya(PreTrainedModel, GenerationMixin):
         return t
 
     def _process_logits(self, logits: torch.Tensor):
+        """Replace NaN values in `logits` with zeros, logging a warning with the raw values when NaNs exist.
+
+        Args:
+            logits: any float tensor (typically `(batch_size, seq_len, vocab_size)`).
+
+        Returns:
+            `logits` unchanged when it is NaN-free, otherwise `torch.nan_to_num(logits)`. Infinities are left
+            as they are.
+        """
         if logits.isnan().any():
             logger.warning(f"logits have nans: {logits.detach().data}")
             logits = torch.nan_to_num(logits)
@@ -1272,6 +1797,43 @@ class Zarya(PreTrainedModel, GenerationMixin):
         timesteps: Optional[torch.FloatTensor] = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> Union[tuple, CausalLMOutputWithPast, TextDiffusionLMOutputWithPast]:
+        """Run the backbone in one of four modes and (when training targets are given) compute the losses.
+
+        Args:
+            input_ids: `(batch_size, seq_len)` token ids (exactly one of `input_ids` / `inputs_embeds`).
+            attention_mask: `(batch_size, seq_len)` mask; `None` means "all ones" where a mask is needed.
+            position_ids: `(batch_size, seq_len)` positions passed to the backbone.
+            past_key_values: optional cache; when `use_cache` is on and it is `None`, a
+                `DiffusionDynamicCache` is created.
+            inputs_embeds: embeddings alternative to `input_ids`.
+            labels: `(batch_size, seq_len)` targets already shifted relative to `logits`; `-100` marks ignored
+                positions. `None` switches to inference mode.
+            use_cache: defaults to `config.use_cache` in eval and to `False` in training.
+            cache_position: passed to the backbone in the slotted-mode branches.
+            timesteps: training only; an `int` is stored into `self.T` (and reset to `None`), otherwise a
+                `(batch_size,)` tensor of diffusion times.
+            **kwargs: forwarded to the backbone; `masked_indices`, `p_mask` and `answer_lengths` are popped
+                from it and used by the slotted-training branch only.
+
+        Returns:
+            `TextDiffusionLMOutputWithPast` with `loss` (`None` in inference), `logits`, `past_key_values`,
+            `hidden_states`, `attentions`, `loss_seq`, `loss_dif`, `acc_seq`, `acc_dif`.
+            The branch is selected as follows:
+            1. `labels is None` and `generation_config.slotted_generation` - plain backbone forward pass, raw
+               logits (used by `generate_slotted`).
+            2. `labels is None` and not `generation_config.slotted_generation` - MDM inference: tokens are re-sorted
+               so that clean tokens come first, the `min(unmasked) + max(masked)` prefix is passed to the backbone under
+               `torch.no_grad()`, and the logits are scattered back to the original order.
+            3. `labels is not None` and `config.slotted_training` - slotted training: AR cross-entropy on
+               non-masked positions plus MDM cross-entropy (divided by `p_mask`) on masked positions, mixed
+               with weights `(1 - diffusion_loss_proportion, diffusion_loss_proportion)`. Requires
+               `masked_indices`, `p_mask` and `answer_lengths` broadcastable with `labels`.
+            4. `labels is not None` and not `slotted_training` - non-slotted training: a diffusion time is sampled
+               (or taken from `timesteps`), the input is noised with `q_xt`, and both a clean-input (AR) pass and
+               a noisy-input (diffusion) pass are run; only positions masked by `q_xt` contribute to the loss.
+               The returned logits are the sum of the log-softmax-normalized logits of both passes.
+            Raises `ValueError` if not exactly one of `input_ids` / `inputs_embeds` is given.
+        """
         masked_indices: Optional[torch.Tensor] = kwargs.pop("masked_indices", None)
         p_mask: Optional[torch.Tensor] = kwargs.pop("p_mask", None)
         answer_lengths: Optional[torch.Tensor] = kwargs.pop("answer_lengths", None)
@@ -1285,7 +1847,7 @@ class Zarya(PreTrainedModel, GenerationMixin):
         )
 
         if use_cache and past_key_values is None:
-            past_key_values = DiffusionDynamicCache()
+            past_key_values = DiffusionDynamicCache(config=self.config)
 
         batch_size = input_ids.shape[0]
         loss = None
@@ -1295,8 +1857,86 @@ class Zarya(PreTrainedModel, GenerationMixin):
         acc_dif = None
         do_sequential = self.config.diffusion_loss_proportion != 1
         do_diffusion = self.config.diffusion_loss_proportion != 0
+        ### Slotted inference
+        if labels is None and self.generation_config.slotted_generation:
+            ### Slotted generation
+            model_output: BaseModelOutputWithPast = self.backbone(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                past_key_values=past_key_values,
+                use_cache=use_cache,
+                cache_position=cache_position,
+                **kwargs,
+            )
+            logits_predicted = model_output[0]
+        elif labels is None and not self.generation_config.slotted_generation:
+            ### Forward pass if not slotted inference
+            # MDM inference: clean tokens are sorted to the front, all masked tokens to the back; only the
+            # prefix `min(unmasked) + max(masked)` is fed to the backbone and the logits are restored to the
+            # original order.
+            if attention_mask is None:
+                attention_mask = torch.ones_like(input_ids)
+            local_num_tokens = input_ids.shape[1]
+            masked = input_ids == self.config.mask_token_id
+            masked = torch.logical_and(masked, attention_mask)
+            masked_tokens_count = masked.sum(dim=1)
+            unmasked_tokens = local_num_tokens - masked_tokens_count  # known tokens, clean tokens
+
+            shuffling = self.config.diffusion_shuffle
+            keep_mask_unshuffled = False
+
+            sort_idx = _sort_indices_only(
+                input_ids,
+                shuffle=shuffling,
+                mask_token_id=self.config.mask_token_id,
+                masked=masked,
+                keep_masks_unshuffled=keep_mask_unshuffled,
+            )
+            x = torch.gather(input_ids, dim=1, index=sort_idx)
+            if sort_idx is not None:  # attention mask should be sorted accordingly
+                attention_mask = torch.gather(attention_mask, dim=1, index=sort_idx)
+                position_ids = (
+                    torch.arange(start=0, end=x.shape[1]).to(device=x.device).to(dtype=torch.long).unsqueeze(0)
+                )
+                if (batch_size := input_ids.shape[0]) != position_ids.shape[0]:
+                    position_ids = position_ids.expand(batch_size, -1)
+                position_ids = torch.gather(position_ids, dim=1, index=sort_idx)
+
+            curr_k_start = unmasked_tokens.min()
+            k = masked_tokens_count.max()
+
+            curr_k_end = curr_k_start + k
+
+            current_input = x[:, :curr_k_end]
+            current_attention_mask = attention_mask[:, :curr_k_end]
+            current_position_ids = position_ids[:, :curr_k_end]
+            with torch.no_grad():
+                model_output: BaseModelOutputWithPast = self.backbone(
+                    input_ids=current_input,
+                    attention_mask=current_attention_mask,
+                    position_ids=current_position_ids,
+                    past_key_values=past_key_values,
+                    use_cache=use_cache,
+                    labels=None,
+                    cache_position=None,
+                    **kwargs,
+                )
+            logits = model_output[0]
+
+            if sort_idx is not None:
+                sort_idx_reversed = get_reverse_indices(sort_idx)
+                logits = torch.gather(
+                    logits.detach(),
+                    dim=1,
+                    index=sort_idx_reversed.unsqueeze(-1).expand(-1, -1, logits.shape[-1]),
+                ).contiguous()
+            logits_predicted = logits
+
         ### Slotted training
-        if self.config.slotted_training:
+        # Targets: `labels`, position mask `masked_indices`, masking probability `p_mask` and
+        # `answer_lengths` (normalizer of the MDM loss).
+        if labels is not None and self.config.slotted_training:
             model_output: BaseModelOutputWithPast = self.backbone(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
@@ -1313,69 +1953,68 @@ class Zarya(PreTrainedModel, GenerationMixin):
             if not torch.isfinite(logits).all():
                 logger.warning(f"logits has nans or infs: {logits.detach().data}")
 
-            if labels is not None:
-                com_logits = logits.float()
-                # Flatten the tokens
-                com_logits = com_logits.view(-1, self.config.vocab_size)
-                labels = labels.view(-1)  # labels already shift
-                masked_indices = masked_indices.view(-1)
-                p_mask = p_mask.view(-1)
-                answer_lengths = answer_lengths.view(-1)
-                labels = labels.to(com_logits.device)
+            com_logits = logits.float()
+            # Flatten the tokens
+            com_logits = com_logits.view(-1, self.config.vocab_size)
+            labels = labels.view(-1)  # labels already shift
+            masked_indices = masked_indices.view(-1)
+            p_mask = p_mask.view(-1)
+            answer_lengths = answer_lengths.view(-1)
+            labels = labels.to(com_logits.device)
 
-                if do_sequential:
-                    # AR loss
-                    AR_indices = masked_indices.logical_not()
-                    if labels[AR_indices].max() == -100:
-                        # if every target is ignored, then consider loss to be 0
-                        AR_loss = torch.tensor(0.0).to(com_logits.device)
-                    else:
-                        AR_loss = cross_entropy(
-                            com_logits[AR_indices],
-                            labels[AR_indices],
-                            ignore_index=-100,
-                            reduction="mean",
-                        )
-                        # calc acc_seq
-                        target = labels[AR_indices]
-                        prediction = com_logits[AR_indices].detach().argmax(-1)
-                        acc_seq = (
-                            torch.where(target != -100, target.eq(prediction), False).sum() / (target != -100).sum()
-                        )
-
-                    sequential_loss_per_token = AR_loss
-
+            if do_sequential:
+                # AR loss
+                AR_indices = masked_indices.logical_not()
+                # Guard both cases: no unmasked (AR) positions at all, and all AR targets ignored
+                if labels[AR_indices].numel() == 0 or labels[AR_indices].max() == -100:
+                    # if every target is ignored, then consider loss to be 0
+                    AR_loss = torch.tensor(0.0).to(com_logits.device)
                 else:
-                    sequential_loss_per_token = torch.tensor([0.0]).to(input_ids.device)
-
-                if do_diffusion:
-                    # #########
-                    # MDM loss
-                    MDM_token_loss = (
-                        cross_entropy(
-                            com_logits[masked_indices],
-                            labels[masked_indices],
-                            ignore_index=-100,
-                            reduction="none",
-                        )
-                        / p_mask[masked_indices]
+                    AR_loss = cross_entropy(
+                        com_logits[AR_indices],
+                        labels[AR_indices],
+                        ignore_index=-100,
+                        reduction="mean",
                     )
-                    # calc acc_dif
-                    target = labels[masked_indices]
-                    prediction = com_logits[masked_indices].detach().argmax(-1)
-                    acc_dif = torch.where(target != -100, target.eq(prediction), False).sum() / (target != -100).sum()
-                    MDM_loss = torch.sum(MDM_token_loss / answer_lengths[masked_indices]) / batch_size
-                    diffusion_loss_per_token = MDM_loss
+                    # calc acc_seq
+                    target = labels[AR_indices]
+                    prediction = com_logits[AR_indices].detach().argmax(-1)
+                    acc_seq = torch.where(target != -100, target.eq(prediction), False).sum() / (target != -100).sum()
 
-                else:
-                    diffusion_loss_per_token = torch.tensor([0.0]).to(input_ids.device)
+                sequential_loss_per_token = AR_loss
 
-                loss = (
-                    self.config.diffusion_loss_proportion * diffusion_loss_per_token
-                    + (1 - self.config.diffusion_loss_proportion) * sequential_loss_per_token
+            else:
+                sequential_loss_per_token = torch.tensor([0.0]).to(input_ids.device)
+
+            if do_diffusion:
+                # #########
+                # MDM loss
+                MDM_token_loss = (
+                    cross_entropy(
+                        com_logits[masked_indices],
+                        labels[masked_indices],
+                        ignore_index=-100,
+                        reduction="none",
+                    )
+                    / p_mask[masked_indices]
                 )
+                # calc acc_dif
+                target = labels[masked_indices]
+                prediction = com_logits[masked_indices].detach().argmax(-1)
+                acc_dif = torch.where(target != -100, target.eq(prediction), False).sum() / (target != -100).sum()
+                MDM_loss = torch.sum(MDM_token_loss / answer_lengths[masked_indices]) / batch_size
+                diffusion_loss_per_token = MDM_loss
+
+            else:
+                diffusion_loss_per_token = torch.tensor([0.0]).to(input_ids.device)
+
+            loss = (
+                self.config.diffusion_loss_proportion * diffusion_loss_per_token
+                + (1 - self.config.diffusion_loss_proportion) * sequential_loss_per_token
+            )
             logits_predicted = logits
-        else:
+        elif labels is not None and not self.config.slotted_training:
+            # Diffusion training: sample t, noise x with `q_xt`, run the clean (AR) and noisy (diffusion) passes.
             if isinstance(timesteps, int):
                 self.T = timesteps
                 timesteps = None
@@ -1399,6 +2038,7 @@ class Zarya(PreTrainedModel, GenerationMixin):
             assert p_mask.ndim == 2
 
             noisy_input = self.q_xt(input_ids, p_mask=p_mask)  # noisy sample
+            # Sort clean tokens first and masked tokens after them (masks in random order).
             if self.config.noise_sorting:
                 # sort inputs and targets before passing to the model
                 sort_idx = _sort_indices_only(
@@ -1434,6 +2074,7 @@ class Zarya(PreTrainedModel, GenerationMixin):
 
             if do_sequential:
                 #### sequential AR-like, no sorting, no masking
+                # Clean input; loss only on positions that are masked in the noisy copy.
                 attention_mask_sequential = attention_mask_sorted if self.config.noise_sorting else attention_mask
                 model_output = self.backbone.forward(
                     x0,  # clean input
@@ -1495,6 +2136,7 @@ class Zarya(PreTrainedModel, GenerationMixin):
                 sequential_loss_per_token = torch.tensor([0.0]).to(input_ids.device)
 
             if do_diffusion:
+                # Noisy input; per-token loss is reweighted by `loss_scale`, and only masked positions are learned.
                 if self.config.noise_sorting:
                     valid_tokens_diffusion = attention_mask_sorted
                 else:
@@ -1595,6 +2237,22 @@ class Zarya(PreTrainedModel, GenerationMixin):
         ignore_index: int = -100,
         add_loss_path: bool = False,
     ) -> torch.Tensor:
+        """Per-token cross-entropy with optional loss reweighting.
+
+        Args:
+            logits: `(batch_size, seq_len, vocab_size)` logits (upcast to float internally).
+            labels: `(batch_size, seq_len)` targets; positions equal to `ignore_index` get zero loss.
+            vocab_size: vocabulary size used to flatten `logits`.
+            loss_scale: `None`, a number or a tensor broadcastable to `(batch_size, seq_len)`; when given, each
+                token loss is multiplied by it.
+            num_items_in_batch: accepted for Trainer compatibility; not used.
+            ignore_index: target value that is ignored in the cross-entropy.
+            add_loss_path: when `True`, each loss is multiplied by `1 + exp(-loss)` (detached factor).
+
+        Returns:
+            `(batch_size, seq_len)` tensor of per-token losses (already multiplied by `loss_scale` and the
+            `add_loss_path` factor when requested).
+        """
         batch_size = logits.shape[0]
 
         # Flatten the tokens
@@ -1624,6 +2282,14 @@ class Zarya(PreTrainedModel, GenerationMixin):
         """
         Tries to infer position ids given attention mask and past kv cache length. All instances when
         `position_ids=None` should call this method.
+
+        Args:
+            inputs_tensor: token ids (or embeddings) of the current input.
+            model_kwargs: generation kwargs; `attention_mask` and `past_key_values` are used if present.
+
+        Returns:
+            `(batch_size, seq_len)` long position ids: `cumsum(attention_mask) - 1` with padded positions set to
+            0 when a mask is given, otherwise `arange(seq_length + past_length)` (padded to the batch size).
         """
         # `input_ids` may be present in the model kwargs, instead of being the main input (e.g. multimodal model)
         if "input_ids" in model_kwargs and model_kwargs["input_ids"].shape[1] > 0:
@@ -1652,6 +2318,16 @@ class Zarya(PreTrainedModel, GenerationMixin):
     ) -> str | None:
         """
         Returns the Hub repo for a deprecated generation mode, if any.
+
+        Args:
+            generation_mode: generation mode requested by the generation config.
+            trust_remote_code: whether the caller allowed loading remote code.
+            custom_generate: custom generation recipe, if any.
+
+        Returns:
+            The repo name from `GENERATION_MODES_MAPPING` when the mode was moved to a `custom_generate` repo
+            (and no `custom_generate` was given), `None` for modes that stay local. Emits a warning in the
+            moved case and raises `ValueError` if `trust_remote_code` is not `True`.
         """
         if custom_generate is not None or "/" not in (repo := GENERATION_MODES_MAPPING[generation_mode]):
             return None
@@ -1678,6 +2354,17 @@ class Zarya(PreTrainedModel, GenerationMixin):
     ) -> dict[str, Any]:
         """
         Extracts and returns the generation mode related keyword arguments from the provided kwargs.
+
+        Args:
+            custom_generate: custom generation callable or recipe name.
+            kwargs: generation kwargs; `tokenizer` and `assistant_tokenizer` are popped from it, and for a
+                custom callable its extra parameters are popped too.
+            synced_gpus: explicit value; when `None` it is derived from DeepSpeed ZeRO-3 / FSDP and world size.
+            assistant_model, streamer: forwarded as is.
+
+        Returns:
+            Dict with the non-`None` of `tokenizer`, `assistant_tokenizer`, `assistant_model`, `streamer`,
+            `synced_gpus` (plus extra kwargs of a custom `custom_generate` callable).
         """
         generation_mode_kwargs = {
             "tokenizer": kwargs.pop("tokenizer", None),
@@ -1701,6 +2388,96 @@ class Zarya(PreTrainedModel, GenerationMixin):
             generation_mode_kwargs = {k: kwargs.pop(k) for k in new_custom_keys if k in kwargs}
         return generation_mode_kwargs
 
+    def _prepare_special_tokens(
+        self,
+        generation_config: ZaryaGenerationConfig,
+        kwargs_has_attention_mask: bool | None = None,
+        device: torch.device | str | None = None,
+        batch_size: int | None = None,
+    ):
+        """
+        Prepares the special tokens for generation, overwriting the generation config with their processed versions
+        converted to tensor.
+
+        Note that `generation_config` is changed in place and stops being serializable after this method is called.
+        That is no problem if called within `generate` (`generation_config` is a local copy that doesn't leave the
+        function). However, if called outside `generate`, consider creating a copy of `generation_config` first.
+
+        Args:
+            generation_config: config modified in place: new attributes `_bos_token_tensor`, `_eos_token_tensor`,
+                `_pad_token_tensor`, `_decoder_start_token_tensor` are written (tensors or `None`).
+            kwargs_has_attention_mask: whether the caller supplied an attention mask; controls padding warnings.
+            device: device of the created tensors (defaults to `self.device`).
+            batch_size: if `None` or `> 1` the input is treated as batched, which enables some warnings.
+
+        Returns:
+            None.
+        """
+
+        # Convert special tokens to tensors
+        def _tensor_or_none(token, device=None):
+            if token is None:
+                return token
+
+            device = device if device is not None else self.device
+            if isinstance(token, torch.Tensor):
+                return token.to(device)
+            return torch.tensor(token, device=device, dtype=torch.long)
+
+        bos_token_tensor = _tensor_or_none(generation_config.bos_token_id, device=device)
+        eos_token_tensor = _tensor_or_none(generation_config.eos_token_id, device=device)
+        pad_token_tensor = _tensor_or_none(generation_config.pad_token_id, device=device)
+        decoder_start_token_tensor = _tensor_or_none(generation_config.decoder_start_token_id, device=device)
+        is_batched_sequence = batch_size is None or batch_size > 1
+
+        # for BC we also try to get `decoder_start_token_id` or `bos_token_id` (#30892)
+        if self.config.is_encoder_decoder:
+            decoder_start_token_tensor = (
+                decoder_start_token_tensor if decoder_start_token_tensor is not None else bos_token_tensor
+            )
+
+        # We can have more than one eos token. Always treat it as a 1D tensor (when it exists).
+        if eos_token_tensor is not None and eos_token_tensor.ndim == 0:
+            eos_token_tensor = eos_token_tensor.unsqueeze(0)
+
+        # Set pad token if unset (and there are conditions to do so)
+        if pad_token_tensor is None and eos_token_tensor is not None:
+            # Only emits the warnings if batch_size>1, as batch_size==1 means no padding, thus no problems
+            if kwargs_has_attention_mask is not None and not kwargs_has_attention_mask and is_batched_sequence:
+                logger.warning(
+                    "The attention mask and the pad token id were not set, with a batched input. As a consequence, you may "
+                    "observe unexpected behavior. Please pass your input's `attention_mask` to obtain reliable results."
+                )
+            pad_token_tensor = eos_token_tensor[0]
+
+        # Sanity checks/warnings
+        if self.config.is_encoder_decoder and decoder_start_token_tensor is None:
+            raise ValueError(
+                "`decoder_start_token_id` or `bos_token_id` has to be defined for encoder-decoder generation."
+            )
+        if eos_token_tensor is not None and torch.isin(eos_token_tensor, pad_token_tensor).any():
+            # Only emits the warning if batch_size>1, as batch_size==1 means no padding, thus no problems
+            if kwargs_has_attention_mask is not None and not kwargs_has_attention_mask and is_batched_sequence:
+                logger.warning_once(
+                    "The attention mask is not set with a batched input, and cannot be inferred from input because pad token "
+                    "is same as eos token. As a consequence, you may observe unexpected behavior. Please pass your input's "
+                    "`attention_mask` to obtain reliable results."
+                )
+        if eos_token_tensor is not None and (torch.is_floating_point(eos_token_tensor) or (eos_token_tensor < 0).any()):
+            logger.warning(
+                f"`eos_token_id` should consist of positive integers, but is {eos_token_tensor}. Your generation "
+                "will not stop until the maximum length is reached. Depending on other flags, it may even crash."
+            )
+
+        # Update generation config with the updated special tokens tensors
+        # NOTE: this must be written into a different attribute name than the one holding the original special tokens
+        # (in their non-tensor form), in order to enable end-to-end compilation. See
+        # https://pytorch.org/docs/stable/torch.compiler_cudagraph_trees.html#limitations
+        generation_config._bos_token_tensor = bos_token_tensor
+        generation_config._eos_token_tensor = eos_token_tensor
+        generation_config._pad_token_tensor = pad_token_tensor
+        generation_config._decoder_start_token_tensor = decoder_start_token_tensor
+
     @torch.no_grad()
     def generate_samples(
         self,
@@ -1713,6 +2490,27 @@ class Zarya(PreTrainedModel, GenerationMixin):
     ):
         """
         Generate samples from the model.
+
+        Masked-token (MDM) decoding: masked positions are unmasked in groups of `k` tokens per step, in the
+        order produced by `_sort_indices_only` (random order for the diffusion steps, left to right for the
+        remaining sequential steps). Every step runs one backbone forward pass and fills `k` positions with a
+        Gumbel-max trick over the logits of the same step (mask token excluded when `temperature < 1` or
+        `top_p < 1`).
+
+        Args:
+            input_ids: `(batch_size, seq_len)` prompt already padded with `mask_token_id` up to the final
+                length to be produced.
+            attention_mask: `(batch_size, seq_len)` mask; when given, masks outside it are ignored.
+            past_key_values: optional input cache; replaced by a fresh `DiffusionDynamicCache` when the kv cache
+                is enabled, otherwise the computation runs without cache.
+            sequential_phase_only: unmask one token at a time, left to right.
+            diffusion_phase_only: put all remaining tokens into the last diffusion step.
+            **model_kwargs: unused remaining kwargs.
+
+        Returns:
+            `(batch_size, seq_len)` long tensor with all masked positions filled, in the original token order.
+            Uses the global RNG (`torch.rand`) unless `temperature == 0`; reproducibility requires a fixed seed.
+            Raises `AssertionError` if both phase flags are set.
         """
         assert not (sequential_phase_only and diffusion_phase_only), (
             "diffusion_phase_only and sequential_phase_only can't be both True"
@@ -1782,6 +2580,7 @@ class Zarya(PreTrainedModel, GenerationMixin):
         else:
             past_key_values = None
 
+        # One iteration per unmasking step: `k` = number of positions filled at this step.
         for i, k in enumerate(unmask_k_tokens):
             curr_k_start = unmasked_tokens.min()
             if uneven_slices := (
@@ -1826,7 +2625,9 @@ class Zarya(PreTrainedModel, GenerationMixin):
             if kv_cache:
                 past_key_values = output.past_key_values
                 # need to store in cache only what was unmasked before this step
-                past_key_values.crop(curr_k_start)
+                # (the newly filled positions are recomputed on the next step with their real tokens)
+                if past_key_values.get_seq_length() > curr_k_start:
+                    past_key_values.crop(-(past_key_values.get_seq_length() - curr_k_start))
             if self.generation_config.use_float64:
                 logits = logits.to(torch.float64)
             if 0 < self.generation_config.temperature < 1:
@@ -1843,6 +2644,7 @@ class Zarya(PreTrainedModel, GenerationMixin):
             # the log normalizing constant, which doesn't
             # affect the argmax operation
             # generate noise on the fly to avoid memory issues
+            # `noise` is standard Gumbel noise; `argmax(logits + noise)` samples from softmax(logits).
             u = torch.rand(
                 (batch_size, k, logits.shape[2]),
                 device=logits.device,
@@ -1856,6 +2658,7 @@ class Zarya(PreTrainedModel, GenerationMixin):
                 y = (logits[:, slice(curr_k_start, curr_k_start + k), :] + noise).argmax(-1)
 
             if uneven_slices:  # batch, may have different slices to fill
+                # Rows with fewer masks receive their share from the tail of `y`
                 for idx, coord in indices_to_fill:
                     x[idx, coord] = y[idx, -real_unmasked[idx] :]
                 unmasked_tokens += real_unmasked
@@ -1864,6 +2667,7 @@ class Zarya(PreTrainedModel, GenerationMixin):
                 unmasked_tokens += k
 
         if sort_idx is not None:
+            # Restore the original token order
             sort_idx_reversed = get_reverse_indices(sort_idx)
             x = torch.gather(x, dim=1, index=sort_idx_reversed)
         return x
@@ -1882,18 +2686,45 @@ class Zarya(PreTrainedModel, GenerationMixin):
         """
         Generate text using speculative decoding approach.
 
+        Slotted generation for a single sequence. The tokens to generate are split into blocks and slots
+        (see `_build_blocks`). Inside a block, one MDM forward pass drafts all slot tokens, one AR forward
+        pass verifies the chosen slots, and the slots whose first-token probability exceeds `slot_threshold`
+        (or the most probable one, if none) are processed:
+        - phase A (`_accept_verified_prefix`): whole slots whose tokens pass `token_threshold` are accepted;
+        - phase B (`_speculative_refinement`): the remaining tokens of the chosen slots are refined
+          iteratively until all are accepted or EOS / a stopping criterion triggers.
+        Generation stops at the first EOS; the returned sequences are cut at EOS.
+
+        Args:
+            self: the `Zarya` instance (static method, passed explicitly by `generate`).
+            input_ids: `(batch_size, prompt_len)` prompt, which may contain mask tokens (then the masks are
+                filled in place and the rest of the tokens are generated after the prompt).
+            logits_processor: accepted for interface compatibility; not used.
+            stopping_criteria: list without `MaxLengthCriteria` (copied and filtered here); the remaining
+                criteria are used as an early stop inside phases A and B.
+            generation_config: `ZaryaGenerationConfig`; read: `max_new_tokens` / `max_length`,
+                `temperature`, `repetition_penalty`, `slot_size`, `serial_num_blocks`, `slot_threshold`,
+                `token_threshold`, `return_dict_in_generate`, `compile_config`, `use_cache`.
+            streamer: only `streamer.end()` is called at the end; generated tokens are not streamed.
+            **model_kwargs: passed to `_init_generation_state` (`attention_mask`, `position_ids`); a provided
+                cache is returned as is in the output object.
+
+        Returns:
+            `ZaryaGenerationOutput` when `return_dict_in_generate=True` (with `tokens_per_forward` = sum of TPF
+            contributions / number of forward passes), otherwise a `(batch_size, seq_len)` long tensor with tokens
+            sorted by position. `use_cache=False` only affects passes made outside the slot algorithm.
         """
         # init values
-        pad_token_id = generation_config._pad_token_tensor
+        # pad_token_id = generation_config._pad_token_tensor
         return_dict_in_generate = generation_config.return_dict_in_generate
 
         batch_size = input_ids.shape[0]
 
-        # `pad_token_id` is created on `inputs_tensor.device` in `_prepare_special_tokens`.
-        # `inputs_tensor` and `input_ids` can live on different devices, so we need to
-        # realign `pad_token_id` with `input_ids` to avoid cross-device ops below.
-        if pad_token_id is not None:
-            pad_token_id = pad_token_id.to(input_ids.device)
+        # # `pad_token_id` is created on `inputs_tensor.device` in `_prepare_special_tokens`.
+        # # `inputs_tensor` and `input_ids` can live on different devices, so we need to
+        # # realign `pad_token_id` with `input_ids` to avoid cross-device ops below.
+        # if pad_token_id is not None:
+        #     pad_token_id = pad_token_id.to(input_ids.device)
 
         model_forward = (
             self.get_compiled_call(generation_config.compile_config)
@@ -1909,6 +2740,10 @@ class Zarya(PreTrainedModel, GenerationMixin):
         serial_num_blocks: int = generation_config.serial_num_blocks
         slot_threshold: float = generation_config.slot_threshold
         token_threshold: float = generation_config.token_threshold
+        max_speculative_slots: int = generation_config.max_speculative_slots
+        for stopping_criterium in stopping_criteria:
+            if isinstance(stopping_criterium, MaxLengthCriteria):
+                stopping_criteria.remove(stopping_criterium)
 
         # ======================================================
         # INITIALIZATION PHASE
@@ -1921,7 +2756,10 @@ class Zarya(PreTrainedModel, GenerationMixin):
         gen_x, gen_pos_ids, cur_x, prompt_pos_ids, cur_attn = _init_generation_state(
             input_ids, gen_length, mask_id, batch_size, **model_kwargs
         )
-        gen_attn = torch.ones_like(gen_x, device=device)
+        # If the prompt mask is all ones there is no padding and the attention mask is not passed downstream.
+        ignore_attn_processing = cur_attn.ne(torch.zeros_like(cur_attn)).all()
+        if not ignore_attn_processing:
+            gen_attn = torch.ones_like(gen_x, device=device)
         # Current context: prompt tokens positions (maybe after reorder)
         cur_pos = prompt_pos_ids.clone()
         # Flag to indicate if EOS token was generated
@@ -1931,6 +2769,7 @@ class Zarya(PreTrainedModel, GenerationMixin):
 
         inner_length = (gen_pos_ids < max_existing_pos).sum(dim=-1).item()
         inner_blocks = []
+        # Masks that lie inside the prompt (fill-in-the-middle) are filled first, then the tokens after it.
         if inner_length > 0:
             inner_blocks, _, _ = _build_blocks(inner_length, serial_num_blocks, slot_size)
         blocks, slot_size, serial_num_blocks = _build_blocks(gen_length, serial_num_blocks, slot_size, inner_length)
@@ -1953,14 +2792,16 @@ class Zarya(PreTrainedModel, GenerationMixin):
 
             cur_gen_x = gen_x[:, block_start:block_end]
             cur_gen_pos_ids = gen_pos_ids[:, block_start:block_end]
-            cur_gen_attn = gen_attn[:, block_start:block_end]
+            if not ignore_attn_processing:
+                cur_gen_attn = gen_attn[:, block_start:block_end]
 
             # Reshape into slots: (batch, num_slots, slot_size)
             num_slots = cur_gen_x.numel() // cur_slot_size
             # Each slot contains cur_slot_size consecutive tokens
             slots_x = cur_gen_x.reshape(batch_size, num_slots, cur_slot_size)
             slots_pos = cur_gen_pos_ids.reshape(batch_size, num_slots, cur_slot_size)
-            slots_attn = cur_gen_attn.reshape(batch_size, num_slots, cur_slot_size)
+            if not ignore_attn_processing:
+                slots_attn = cur_gen_attn.reshape(batch_size, num_slots, cur_slot_size)
 
             # ==================================================================
             # SLOT LOOP: process slots until all are accepted
@@ -1971,15 +2812,18 @@ class Zarya(PreTrainedModel, GenerationMixin):
                 # Ensure proper shape for slot processing
                 slots_x = slots_x.reshape(batch_size, -1, cur_slot_size)
                 slots_pos = slots_pos.reshape(batch_size, -1, cur_slot_size)
-                slots_attn = slots_attn.reshape(batch_size, -1, cur_slot_size)
+                if not ignore_attn_processing:
+                    slots_attn = slots_attn.reshape(batch_size, -1, cur_slot_size)
 
                 # Flatten for model input: (batch_size, num_slots * slot_size)
                 flat_x = slots_x.reshape(batch_size, -1)
                 flat_pos = slots_pos.reshape(batch_size, -1)
-                flat_attn = slots_attn.reshape(batch_size, -1)
+                if not ignore_attn_processing:
+                    flat_attn = slots_attn.reshape(batch_size, -1)
 
                 # Replace tokens at prompt positions with actual prompt tokens
                 # This should prevent overwriting prompt content with mask tokens
+                # (positions of slot tokens and prompt tokens coincide only for fill-in-the-middle).
                 prompt_overlap = torch.isin(flat_pos, prompt_pos_ids)
                 if prompt_overlap.any():
                     flat_x[prompt_overlap] = input_ids[torch.isin(prompt_pos_ids, flat_pos)]
@@ -1994,18 +2838,22 @@ class Zarya(PreTrainedModel, GenerationMixin):
                     # This builds the complete input sequence for the first forward pass
                     input_ids = torch.cat((cur_x, flat_x), dim=1)
                     input_pos = torch.cat((cur_pos, flat_pos), dim=1)
-                    input_attn = torch.cat((cur_attn, flat_attn), dim=1)
+                    input_attn = None
+                    if not ignore_attn_processing:
+                        input_attn = torch.cat((cur_attn, flat_attn), dim=1)
                 else:
                     # Subsequent iterations: only process generated slots
                     # KV cache already contains prompt context, so we only compute for new slots
                     input_ids = flat_x
                     input_pos = flat_pos
-                    input_attn = flat_attn
+                    input_attn = None
+                    if not ignore_attn_processing:
+                        input_attn = flat_attn
 
                 outputs = model_forward(
                     input_ids=input_ids,
                     position_ids=input_pos,
-                    attention_mask=input_attn,
+                    attention_mask=input_attn if not ignore_attn_processing else None,
                     past_key_values=past_key_values,
                     use_cache=True,
                     logits_to_keep=flat_x.shape[1],  # Calculate logits for the generated portion only
@@ -2017,9 +2865,11 @@ class Zarya(PreTrainedModel, GenerationMixin):
 
                 # Update KV cache (cut to current context) and verify sync
                 past_key_values = outputs.past_key_values
+                # Mark past_key_values (Cache) for past recording, as we will need to rollback it
+                past_key_values.activate_past_recording()
                 past_key_values.crop(-flat_x.shape[1])
                 # Verify KV cache is properly synchronized with current context
-                assert cur_x.shape[-1] == past_key_values.layers[0].keys.shape[-2]
+                assert cur_x.shape[-1] == past_key_values.get_seq_length()
 
                 # ==============================================================
                 # 1. DRAFT GENERATION: use MDM logits to greedily predict tokens
@@ -2047,23 +2897,23 @@ class Zarya(PreTrainedModel, GenerationMixin):
                 slot_conf = x0_p_slots[:, :, 0]  # (bsz, num_slots)  # first token = slot confidence
 
                 # =====================================================================
-                # BLOCK SELECTION: Identify confident slots
+                # SLOT SELECTION: Identify confident slots
                 # =====================================================================
                 # Identify confident slots based on slot_threshold
                 # Only slots with confidence above threshold are considered for acceptance
                 # Select confident slots
                 is_confident = slot_conf > slot_threshold
-                counts_slot = is_confident.sum(dim=1).item()
-                topk_indices = is_confident[0].nonzero(as_tuple=True)[0]
-
                 # CRITICAL SAFETY MECHANISM:
                 # If no slots are confident enough, select the most confident one
-                # This ensures we always have at least one block to process
+                # This ensures we always have at least one slot to process
                 # Without this, generation could stall entirely
-                if counts_slot <= 0:
-                    counts_slot = 1
-                    _, topk_indices = torch.topk(slot_conf.squeeze(0), k=1)
-
+                # But with no upper limit there is high risk of OutOfMemory errors later
+                counts_slot = (
+                    is_confident.sum(dim=1).clamp(min=1, max=max_speculative_slots).item()
+                    if max_speculative_slots > 0
+                    else is_confident.sum(dim=1).clamp(min=1).item()
+                )
+                _, topk_indices = torch.topk(slot_conf.squeeze(0), k=counts_slot)
                 # Choose slot (sort indices for consistent processing order)
                 topk_indices, _ = torch.sort(topk_indices)
 
@@ -2078,14 +2928,16 @@ class Zarya(PreTrainedModel, GenerationMixin):
                 # Use KV cache to efficiently verify the draft tokens
                 # This is the key efficiency gain: verify multiple slots with one forward pass
                 verify_probs, _ = _verify_and_update_probs(
-                    model_forward,
-                    chosen_slots.reshape(1, -1),
-                    chosen_pos.reshape(1, -1),
-                    torch.hstack((cur_attn, torch.ones_like(chosen_slots.reshape(1, -1)))),
-                    past_key_values,
-                    cur_x,
-                    temperature,
-                    repetition_penalty,
+                    model=model_forward,
+                    input_ids=chosen_slots.reshape(1, -1),
+                    position_ids=chosen_pos.reshape(1, -1),
+                    attention_mask=torch.hstack((cur_attn, torch.ones_like(chosen_slots.reshape(1, -1))))
+                    if not ignore_attn_processing
+                    else None,
+                    past_key_values=past_key_values,
+                    cur_x=cur_x,
+                    temperature=temperature,
+                    repetition_penalty=repetition_penalty,
                 )
                 # Update slot probabilities with AR verification
                 # Keep first token probability from draft (already computed),
@@ -2099,7 +2951,6 @@ class Zarya(PreTrainedModel, GenerationMixin):
                 # ==============================================================
                 # 3. Phase A: Try to accept complete slots
                 # ==============================================================
-
                 result = _accept_verified_prefix(
                     chosen_slots,
                     chosen_pos,
@@ -2119,6 +2970,7 @@ class Zarya(PreTrainedModel, GenerationMixin):
                     device,
                     stopping_criteria,
                     logits_processor,
+                    ignore_attn_processing,
                 )
                 if result is not None:  # prefix_slot_tag analog (except len(remain_indices)>0)
                     sum_TPF += result["sum_TPF_add"]
@@ -2133,18 +2985,15 @@ class Zarya(PreTrainedModel, GenerationMixin):
                     prefix_slot_tag = result["prefix_slot_tag"]
 
                 if prefix_slot_tag:
-                    # =====================================================================
                     # UPDATE MASKS: Remove accepted slots from future processing
-                    # =====================================================================
                     slots_x, slots_pos = _remove_accepted_slots(slots_x, slots_pos, indices_to_remove)
-
                     continue  # Reiterate with remaining slots
 
                 else:
                     # No slots were accepted in prefix phase, update KV cache for next iteration
                     past_key_values = outputs.past_key_values
                     past_key_values.crop(-chosen_slots.reshape(1, -1).shape[1])
-                    assert cur_x.shape[-1] == past_key_values.layers[0].keys.shape[-2]
+                    assert cur_x.shape[-1] == past_key_values.get_seq_length()
 
                 # ==============================================================
                 # 4. Phase B: Speculative refinement for remaining tokens
@@ -2169,6 +3018,7 @@ class Zarya(PreTrainedModel, GenerationMixin):
                     max_existing_pos,
                     stopping_criteria,
                     logits_processor,
+                    ignore_attn_processing,
                 )
 
                 sum_TPF += refine_result["sum_TPF_add"]
@@ -2185,10 +3035,11 @@ class Zarya(PreTrainedModel, GenerationMixin):
                 # These tokens are now verified and will form the basis for next iteration
                 cur_x = torch.cat((cur_x, kept_tokens), dim=1)
                 cur_pos = torch.cat((cur_pos, kept_pos_ids), dim=1)
-                cur_attn = torch.cat((cur_attn, torch.ones_like(kept_tokens)), dim=1)
+                if not ignore_attn_processing:
+                    cur_attn = torch.cat((cur_attn, torch.ones_like(kept_tokens)), dim=1)
 
                 # Verify KV cache is properly synchronized
-                assert cur_x.shape[-1] == past_key_values.layers[0].keys.shape[-2]
+                assert cur_x.shape[-1] == past_key_values.get_seq_length()
 
                 eos_in_loop = refine_result["eos_found"]
                 first_eos_slot_idx = refine_result["first_eos_slot_idx"]
@@ -2244,6 +3095,9 @@ class Zarya(PreTrainedModel, GenerationMixin):
         logits_processor: Optional[LogitsProcessorList] = None,
         stopping_criteria: Optional[StoppingCriteriaList] = None,
         prefix_allowed_tokens_fn: Optional[Callable[[int, torch.Tensor], list[int]]] = None,
+        synced_gpus: Optional[bool] = None,
+        assistant_model: Optional["PreTrainedModel"] = None,
+        streamer: Optional["BaseStreamer"] = None,
         negative_prompt_ids: Optional[torch.Tensor] = None,
         negative_prompt_attention_mask: Optional[torch.Tensor] = None,
         custom_generate: Optional[Union[str, Callable]] = None,
@@ -2294,6 +3148,18 @@ class Zarya(PreTrainedModel, GenerationMixin):
                 on the batch ID `batch_id` and the previously generated tokens `inputs_ids`. This argument is useful
                 for constrained generation conditioned on the prefix, as described in [Autoregressive Entity
                 Retrieval](https://huggingface.co/papers/2010.00904).
+            synced_gpus (`bool`, *optional*):
+                Whether to continue running the while loop until max_length. Unless overridden, this flag will be set
+                to `True` if using `FullyShardedDataParallel` or DeepSpeed ZeRO Stage 3 with multiple GPUs to avoid
+                deadlocking if one GPU finishes generating before other GPUs. Otherwise, defaults to `False`.
+            assistant_model (`PreTrainedModel`, *optional*):
+                An assistant model that can be used to accelerate generation. The assistant model must have the exact
+                same tokenizer. The acceleration is achieved when forecasting candidate tokens with the assistant model
+                is much faster than running generation with the model you're calling generate from. As such, the
+                assistant model should be much smaller.
+            streamer (`BaseStreamer`, *optional*):
+                Streamer object that will be used to stream the generated sequences. Generated tokens are passed
+                through `streamer.put(token_ids)` and the streamer is responsible for any further processing.
             negative_prompt_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
                 The negative prompt needed for some processors such as CFG. The batch size must match the input batch
                 size. This is an experimental feature, subject to breaking API changes in future versions.
@@ -2329,10 +3195,20 @@ class Zarya(PreTrainedModel, GenerationMixin):
 
                     - [`~generation.GenerateEncoderDecoderOutput`],
                     - [`~generation.GenerateBeamEncoderDecoderOutput`]
+
+        Zarya-specific behavior (the body is `GenerationMixin.generate` adapted for this model):
+            - The decoding algorithm is chosen only by `generation_config.slotted_generation`:
+              `True` calls `generate_slotted` once per batch row and pads the rows with `pad_token_id`;
+              `False` calls `generate_samples` on the batch padded with `mask_token_id` up to `max_length`.
+            - `logits_processor`, `prefix_allowed_tokens_fn`, `assistant_model` and a callable `custom_generate`
+              are not used by these two loops; beam-style decoding is not implemented for them.
+            - A provided all-ones attention mask is dropped (set to `None`) before generation, so the MDM branch
+              cannot read it back from `model_kwargs`; the slotted loop treats it as "no padding".
+            - `self.generation_config` is overwritten with the prepared config; the previous one is kept in
+              `self.generation_config_default`.
+            - In slotted mode the returned sequences are prompt + generated tokens, cut at the first EOS, and
+              `tokens_per_forward` (when `return_dict_in_generate=True`) is the mean over the batch.
         """
-        synced_gpus = None
-        assistant_model = None
-        streamer = None
         # 0.a. If requested, load an arbitrary generation recipe from the Hub and run it instead
         trust_remote_code = kwargs.pop("trust_remote_code", None)
 
@@ -2354,6 +3230,71 @@ class Zarya(PreTrainedModel, GenerationMixin):
                 custom_generate, trust_remote_code=trust_remote_code, **kwargs
             )
             return custom_generate_function(model=self, **generate_arguments)
+
+        # 0.b. If requested, switched to continuous batching generation
+        if kwargs.get("cache_implementation") == "paged":
+            logger.warning(
+                "Detected cache_implementation=paged: switching to continuous batching. You should consider using "
+                "generate_batch directly instead."
+            )
+
+            # generate_batch expects a list of lists of ints, so we create it from the inputs or input_ids
+            inputs = inputs if inputs is not None else kwargs.get("input_ids")
+            if inputs is None:
+                raise ValueError("inputs or input_ids must be provided for CB generation.")
+
+            if inputs.dim() == 1:
+                inputs = inputs.unsqueeze(0).tolist()
+            elif inputs.dim() == 2:
+                inputs = inputs.tolist()
+            else:
+                raise ValueError(f"inputs must be a 1D or 2D tensor, got {inputs.dim() = }")
+
+            # some arguments are not supported for continuous batching
+            if stopping_criteria is not None:
+                raise NotImplementedError(
+                    f"stopping_criteria is not supported for continuous batching. Got {stopping_criteria = }"
+                )
+            if prefix_allowed_tokens_fn is not None:
+                raise NotImplementedError(
+                    f"prefix_allowed_tokens_fn is not supported for continuous batching. Got {prefix_allowed_tokens_fn = }"
+                )
+            if assistant_model is not None:
+                raise NotImplementedError(
+                    f"assistant_model is not supported for continuous batching. Got {assistant_model = }"
+                )
+            if streamer is not None:
+                raise NotImplementedError(f"streaming is not supported for continuous batching. Got {streamer = }")
+            if negative_prompt_ids is not None:
+                raise NotImplementedError(
+                    f"negative_prompt_ids is not supported for continuous batching. Got {negative_prompt_ids = }"
+                )
+            if negative_prompt_attention_mask is not None:
+                raise NotImplementedError(
+                    f"negative_prompt_attention_mask is not supported for continuous batching. Got {negative_prompt_attention_mask = }"
+                )
+
+            # others are ignored
+            if synced_gpus is not None:
+                logger.warning(f"synced_gpus is ignored for continuous batching. Got {synced_gpus = }")
+            num_beams = kwargs.get("num_beams", 1)
+            if num_beams > 1:
+                logger.warning(f"num_beams is not supported for continuous batching yet. Got {num_beams = }. ")
+
+            # switch to CB
+            outputs = self.generate_batch(
+                inputs=inputs,
+                generation_config=self._prepare_generation_config(generation_config, **kwargs)[0],
+                **kwargs,
+            )
+            sequences = [
+                outputs[f"req_{i}"].prompt_ids + outputs[f"req_{i}"].generated_tokens for i in range(len(outputs))
+            ]
+
+            # To use the same indexing (outputs[0]) as the regular generate method, we unsqueeze the tensor
+            sequences_as_tensor = torch.tensor(sequences, dtype=torch.long, device=self.device)
+            sequences_as_tensor = sequences_as_tensor.unsqueeze(0)
+            return sequences_as_tensor
 
         # 1. Handle `generation_config` and kwargs that might update it, and validate the `.generate()` call
         generation_mode_kwargs = self._extract_generation_mode_kwargs(
@@ -2402,7 +3343,7 @@ class Zarya(PreTrainedModel, GenerationMixin):
         batch_size = inputs_tensor.shape[0]
 
         device = inputs_tensor.device
-        self._prepare_special_tokens(generation_config, kwargs_has_attention_mask, device=device)
+        self._prepare_special_tokens(generation_config, kwargs_has_attention_mask, device=device, batch_size=batch_size)
 
         # decoder-only models must use left-padding for batched generation.
         if not self.config.is_encoder_decoder:
@@ -2443,6 +3384,23 @@ class Zarya(PreTrainedModel, GenerationMixin):
         accepts_position_ids = "position_ids" in set(inspect.signature(self.forward).parameters.keys())
         if not kwargs_has_position_ids and accepts_position_ids and not self.config.is_encoder_decoder:
             model_kwargs["position_ids"] = self._prepare_position_ids_for_generation(inputs_tensor, model_kwargs)
+
+        # We can drop the mask altogether if it's all 1s, i.e. no padding, to make downstream attention mask creation and inference
+        # faster (we will never have padding). Note that we cannot drop it earlier, as position_ids creation absolutely needs to check
+        # the mask even if it's only 1s, in case we restart from an existing cache and only new sequence input_ids
+        # NOTE: The only exception is FA under static caches: it needs this information to unpad out invalid kv entries
+        using_static_cache = generation_config.cache_implementation == "static" or isinstance(
+            model_kwargs.get("past_key_values"), StaticCache
+        )
+        if (
+            not self.config.is_encoder_decoder
+            and accepts_attention_mask
+            and not (is_flash_attention_requested(self.config) and using_static_cache)
+            and (model_kwargs["attention_mask"] == 1).all()
+        ):
+            # Record the length to slice correctly in `_prefill` if restarting from existing Cache
+            generation_config._mask_length = model_kwargs["attention_mask"].shape[1]
+            model_kwargs["attention_mask"] = None
 
         # 5. Prepare `input_ids` which will be used for auto-regressive generation
         input_ids = inputs_tensor if model_input_name == "input_ids" else model_kwargs.pop("input_ids")
@@ -2500,7 +3458,8 @@ class Zarya(PreTrainedModel, GenerationMixin):
                 generation_config, model_kwargs, assistant_model, batch_size, max_cache_length, device
             )
 
-        if self.device.type != input_ids.device.type:
+        # Inputs on CPU are supported: `prepare_inputs_for_generation` moves them to the model device before each forward
+        if self.device.type != input_ids.device.type and input_ids.device.type != "cpu":
             warnings.warn(
                 "You are calling .generate() with the `input_ids` being on a device type different"
                 f" than your model's device. `input_ids` is on {input_ids.device.type}, whereas the model"
@@ -2535,12 +3494,17 @@ class Zarya(PreTrainedModel, GenerationMixin):
         self.generation_config_default = deepcopy(self.generation_config)
         self.generation_config = generation_config
 
+        # Slotted mode: one row at a time through `generate_slotted`, rows padded at the end.
         if self.generation_config.slotted_generation:
             samples = []
             tpfs = []
             for idx in range(input_ids.shape[0]):
                 model_kwargs_inner = {
-                    key: (value[idx].unsqueeze(0) if key in {"attention_mask", "position_ids"} else value)
+                    key: (
+                        value[idx].unsqueeze(0)
+                        if key in {"attention_mask", "position_ids"} and value is not None
+                        else value
+                    )
                     for key, value in model_kwargs.items()
                 }
                 result = self.generate_slotted(
@@ -2569,6 +3533,7 @@ class Zarya(PreTrainedModel, GenerationMixin):
                 result = samples
 
         else:
+            # MDM mode: pad the batch with mask tokens up to `max_length` and unmask them in `generate_samples`.
             result = self.generate_samples(
                 torch.cat(
                     (
@@ -2603,6 +3568,7 @@ class Zarya(PreTrainedModel, GenerationMixin):
 
 
 # Register the model so that it is available for transformer pipelines, auto-loading, etc.
+# (`ZaryaConfig` is also registered with `AutoConfig` at the end of `configuration.py`.)
 ZaryaConfig.register_for_auto_class()
 Zarya.register_for_auto_class("AutoModel")
 Zarya.register_for_auto_class("AutoModelForCausalLM")

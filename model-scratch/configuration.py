@@ -31,6 +31,7 @@ class ZaryaConfig(Qwen3Config):
     keys_to_ignore_at_inference = ["past_key_values"]
 
     # Default tensor parallel plan for base model
+    # (module name -> sharding strategy used by the backbone's parameter-sharding plan).
     base_model_tp_plan = {
         "layers.*.self_attn.q_proj": "colwise",
         "layers.*.self_attn.k_proj": "colwise",
@@ -47,7 +48,9 @@ class ZaryaConfig(Qwen3Config):
         "layers": (["hidden_states", "attention_mask"], ["hidden_states"]),
         "norm": (["hidden_states"], ["hidden_states"]),
     }
+    # Name of the class inside `transformers.models` that is instantiated as the backbone by `Zarya`.
     backbone_class = "Qwen3ForCausalLM"
+    # Backbone (Qwen3-like) architecture fields.
     vocab_size: int = 151936
     hidden_size: int = 1024
     intermediate_size: int = 22016
@@ -56,7 +59,7 @@ class ZaryaConfig(Qwen3Config):
     num_key_value_heads: Optional[int] = 12
     head_dim: int = 128
     hidden_act: str = "silu"
-    max_position_embeddings: int = 2048
+    max_position_embeddings: int = 32768
     initializer_range: float = 0.02
     rms_norm_eps: float = 1e-6
     use_cache: bool = True
@@ -70,9 +73,12 @@ class ZaryaConfig(Qwen3Config):
     pad_token_id: Optional[int] = None
     bos_token_id: Optional[int] = None
     eos_token_id: Optional[Union[int, list[int]]] = None
+    # Diffusion settings read by `Zarya` (`modeling.py`):
     dropout: float = 0.1
+    # `alpha_0` / `noise_eps` define the linear noise schedule `alpha(t) = alpha_0 * (1 - (1 - eps) * t)`.
     alpha_0: float = 0.25
     noise_eps: float = 1e-3
+    # Weight of the MDM loss in `forward`: `p * MDM + (1 - p) * AR`.
     diffusion_loss_proportion: float = 0.5
     sequential_attn_mode: str = "mixed"
     diffusion_attn_mode: str = "mixed"
@@ -102,6 +108,16 @@ class ZaryaConfig(Qwen3Config):
         rope_scaling: Optional[dict] = None
 
     def __post_init__(self, **kwargs):
+        """Finalize the config: drop `sliding_window` when disabled, default the KV-head count and build the
+        per-layer attention type list (`sliding_attention` for layers `>= max_window_layers` when a sliding
+        window is set, `full_attention` otherwise), then run the parent initialization.
+
+        Args:
+            **kwargs: forwarded to `Qwen3Config.__post_init__`.
+
+        Returns:
+            None; the instance is modified in place.
+        """
         self.sliding_window = self.sliding_window if self.use_sliding_window else None
         if self.num_key_value_heads is None:
             self.num_key_value_heads = self.num_attention_heads
@@ -116,6 +132,14 @@ class ZaryaConfig(Qwen3Config):
         super().__post_init__(**kwargs)
 
     def update_from_string(self, update_str: str):
+        """Apply a `key=value` update string and rebuild `layer_types` if the layer count changed.
+
+        Args:
+            update_str: update string in the parent class format.
+
+        Returns:
+            None; the instance is modified in place.
+        """
         super().update_from_string(update_str)
         if self.layer_types is not None and len(self.layer_types) != self.num_hidden_layers:
             self.layer_types = [
